@@ -234,7 +234,7 @@ function parseFederalOcrLine(rawText) {
   return {
     txnDate,
     valueDate,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     tranType: fuzzyTranType(tranTypeRaw),
     tranTypeRaw,
     tranId,

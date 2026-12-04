@@ -26,8 +26,20 @@ function extractPrintedTotals(lines) {
 // Column x-boundaries: midpoints between neighbouring header words.
 function columnBounds(line) {
   const at = (pattern) => line.items.find((item) => pattern.test(clean(item.text)))?.x;
-  const [particulars, debit, credit, balance] = [/^Particulars$/i, /^Debit$/i, /^Credit$/i, /^Balance$/i].map(at);
-  return { particulars, debit, credit, balance };
+  const [valueDate, particulars, debit, credit, balance] = [/^Value( Date)?$/i, /^Particulars$/i, /^Debit$/i, /^Credit$/i, /^Balance$/i].map(at);
+  // Particulars text is left-aligned under a centred header, so its left edge is between the two headers.
+  return { particulars: (valueDate + particulars) / 2, debit, credit, balance };
+}
+
+// The statement's own abbreviation list: the narration's first word names the channel.
+const TRAN_TYPES = new Set(["UPI", "POS", "ATM", "NEFT", "IMPS", "RTGS", "IFT", "CHQ", "ACH", "NACH", "ECS", "SI", "TPT", "FT", "TRF", "A2A"]);
+
+// "UPI/DR/630647816809/PAYTM ..." -> UPI, 630647816809. The ID is the first "/" segment that is one
+// 10-22 character code with a digit (UPI/POS/ATM RRN, NEFT UTR); the narration itself is left as printed.
+function tranFields(narration) {
+  const type = /^[A-Za-z0-9]+/.exec(narration)?.[0].toUpperCase();
+  const tranId = narration.split("/").map((segment) => segment.trim()).find((segment) => /^(?=.*\d)[A-Z0-9]{10,22}$/i.test(segment));
+  return { tranType: TRAN_TYPES.has(type) ? type : "", tranId: tranId ?? "" };
 }
 
 function parseIdfcFirstTransactions(lines) {
@@ -67,7 +79,7 @@ function parseIdfcFirstTransactions(lines) {
 
     // A dateless block (a particulars cell split by a large line gap) joins the next row on the
     // page, or the previous one when it is the page's last block.
-    const hasDate = (cluster) => cluster.some((line) => line.items.some((item) => item.x < header.particulars - 40 && DATE.test(clean(item.text))));
+    const hasDate = (cluster) => cluster.some((line) => line.items.some((item) => item.x < header.particulars && DATE.test(clean(item.text))));
     const rows = [];
     let pending = [];
     for (const cluster of clusters) {
@@ -80,18 +92,19 @@ function parseIdfcFirstTransactions(lines) {
 
     for (const cluster of rows) {
       const items = cluster.flatMap((line) => line.items.map((item) => ({ ...item, text: clean(item.text) })));
-      const date = items.find((item) => item.x < header.particulars - 40 && DATE.test(item.text));
+      const date = items.find((item) => item.x < header.particulars && DATE.test(item.text));
       const column = (from, to) => items.filter((item) => item.x >= from && item.x < to && AMOUNT.test(item.text)).map((item) => parseAmount(item.text));
       const [withdrawal = null] = column(bounds.debit, bounds.credit);
       const [deposit = null] = column(bounds.credit, bounds.balance);
       const [balance = null] = column(bounds.balance, Infinity);
       if (balance === null || (withdrawal === null && deposit === null)) continue;
+      const particulars = clean(cluster.flatMap((line) => line.items.filter((item) => item.x >= header.particulars && item.x < bounds.cheque).map((item) => item.text)).join(" "))
+        .replace(/\/ +/g, "/");
       transactions.push({
         sequence: transactions.length + 1,
         date: parseDate(date.text),
-        particulars:
-          clean(cluster.flatMap((line) => line.items.filter((item) => item.x >= header.particulars - 40 && item.x < bounds.cheque).map((item) => item.text)).join(" "))
-            .replace(/\/ +/g, "/") || "TRANSACTION",
+        particulars,
+        ...tranFields(particulars),
         chequeNo: items.find((item) => item.x >= bounds.cheque && item.x < bounds.debit && /^\d+$/.test(item.text))?.text ?? null,
         withdrawal,
         deposit,

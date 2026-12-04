@@ -115,7 +115,7 @@ function parsePageRows(words, columns, period, notes) {
             .sort((a, b) => level(a) - level(b) > 6 ? 1 : level(b) - level(a) > 6 ? -1 : a.x - b.x)
             .map((word) => word.text)
             .join(" "),
-        ) || "TRANSACTION",
+        ) || "",
       withdrawal: debit?.value ?? null,
       deposit: credit?.value ?? null,
       balance: balance ? (balance.side === "Dr" ? -balance.value : balance.value) : null,

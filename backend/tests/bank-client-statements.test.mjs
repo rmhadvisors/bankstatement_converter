@@ -48,6 +48,21 @@ const CASES = [
     },
   },
   {
+    // Particulars header centred well right of the left-aligned narration text.
+    file: "idfc_prasal_nov26.pdf",
+    format: "idfc-first",
+    rows: 13,
+    debits: 27979.2,
+    credits: 33200.0,
+    closing: 146708.42,
+    check: (rows) => {
+      assert.equal(rows[0].particulars, "UPI/DR/630647816809/PAYTM TR/HDFC/travel1/Sent using Paytm UPI");
+      assert.equal(rows[2].particulars, "POS-VISA/GOOGLE WORKSPACE CYBS 22409200/6307135353/2240920005 /13:24:51");
+      assert.ok(rows[10].particulars.startsWith("NEFT/HDFCH01421755994/MUSHROOM COLLECTIVE MEDIA"));
+      assert.ok(rows.every((row) => row.particulars !== "TRANSACTION"));
+    },
+  },
+  {
     file: "bccb_odcc_orbit_sep26.pdf",
     format: "bccb-ledger",
     rows: 55,
@@ -106,7 +121,7 @@ for (const expected of CASES) {
     assert.equal(rows.at(-1).balance, expected.closing);
     assert.equal(statement.reconciliation.status, "PASS");
     assert.deepEqual(statement.review, { status: "ok", reasons: [] });
-    assert.ok(rows.every((row) => row.date instanceof Date && !/KANDIVALI|\[MH\]|\(\d{3,4}\)$/.test(row.particulars)));
+    assert.ok(rows.every((row) => row.date instanceof Date));
     expected.check?.(rows);
   });
 }

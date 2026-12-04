@@ -195,7 +195,7 @@ function isSkippableDescription(text) {
 function normalizeParticulars(parts) {
   const cleanedParts = parts.map(part => clean(part).replace(/^\d{2}[./-]\d{2}[./-]\d{2,4}\s*/, ""));
   const merged = clean(cleanedParts.filter((part) => part && !isSkippableDescription(part)).join(" "));
-  return merged || "TRANSACTION";
+  return merged || "";
 }
 
 function extractPrintedTotalsFromColumnar(texts) {
@@ -306,7 +306,7 @@ function buildTransactionsFromBalanceDeltas(balanceSequence, dates, descriptions
 
     if (Math.abs(delta) < 0.01) continue;
 
-    const particulars = narrationGroups[transactions.length] || "TRANSACTION";
+    const particulars = narrationGroups[transactions.length] || "";
 
     transactions.push({
       date: takeDate(dates, dateIndex),
@@ -452,7 +452,7 @@ function parseSocietyCoopStatement(lines) {
 
     transactions.push({
       date,
-      particulars: particulars || "TRANSACTION",
+      particulars: particulars || "",
       chequeNo: null,
       withdrawal: isDeposit ? null : roundMoney(withdrawalAmounts[withdrawalIndex++] || null),
       deposit: isDeposit ? roundMoney(depositAmounts[depositIndex++] || null) : null,
@@ -656,7 +656,7 @@ function parseAxisOcrSubTable(tableLines, lastKnownDateObj, previousClosingBalan
       date = lastDate;
     }
     
-    const particulars = narrationGroups[i] || "TRANSACTION";
+    const particulars = narrationGroups[i] || "";
     const isDeposit = /(\bCR\b|Deposits|Deposit|BY\s+TRF|BY\s+CTS|Int\.Pd|REFUND|HB\s+INFOTECH|Rev\.of|Rev\s+of|SELF)/i.test(particulars);
     
     let balance = null;

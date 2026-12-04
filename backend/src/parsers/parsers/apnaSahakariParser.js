@@ -122,7 +122,7 @@ function parseTransactionRow(items, anchors) {
 
   return {
     date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo: instrument,
     withdrawal: isDebit ? amount : null,
     deposit: isDebit ? null : amount,

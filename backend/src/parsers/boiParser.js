@@ -88,7 +88,7 @@ function parseRowHeader(entry, columns) {
 
   return {
     date,
-    particulars: narration || "TRANSACTION",
+    particulars: narration || "",
     chequeNo: null,
     withdrawal: distanceToDebit <= distanceToCredit ? Math.abs(amountItem.value) : null,
     deposit: distanceToCredit < distanceToDebit ? Math.abs(amountItem.value) : null,

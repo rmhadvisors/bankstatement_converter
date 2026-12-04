@@ -140,7 +140,7 @@ function parseBccbRow(match) {
     date,
     txnDate: date,
     valueDate,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo: reff,
     withdrawal: debit > 0 ? debit : null,
     deposit: credit > 0 ? credit : null,

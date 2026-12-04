@@ -72,7 +72,7 @@ function parseSbiTransactionLine(text, pendingNarration, previousBalance, sequen
     sequence,
     date,
     valueDate,
-    particulars: clean([...pendingNarration, lineNarration].join(" ")) || "TRANSACTION",
+    particulars: clean([...pendingNarration, lineNarration].join(" ")) || "",
     chequeNo: null,
     withdrawal,
     deposit,

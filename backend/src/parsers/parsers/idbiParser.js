@@ -112,7 +112,7 @@ function parseIdbiRow(entry, columns) {
     date,
     txnDate: date,
     valueDate,
-    particulars: narration || "TRANSACTION",
+    particulars: narration || "",
     chequeNo: chequeItem ? clean(chequeItem.text) : null,
     withdrawal: amountItem && isDebit ? Math.abs(amountItem.value) : null,
     deposit: amountItem && !isDebit ? Math.abs(amountItem.value) : null,

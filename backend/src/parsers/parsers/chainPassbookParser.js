@@ -274,7 +274,7 @@ function parseChainPassbook(lines) {
     last = date ?? last;
     transactions.push({
       date,
-      particulars: String(row.particulars || "").replace(/\s+/g, " ").trim() || "TRANSACTION",
+      particulars: String(row.particulars || "").replace(/\s+/g, " ").trim() || "",
       chequeNo: null,
       withdrawal: row.delta < 0 ? Math.abs(row.delta) : null,
       deposit: row.delta > 0 ? row.delta : null,

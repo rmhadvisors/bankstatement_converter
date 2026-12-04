@@ -372,7 +372,7 @@ function buildRow(rowLines, anchors) {
   const date = buildDate(postedDate.slice(0, 2), postedDate.slice(3, 5), postedDate.slice(6, 10));
   const tranId = leftGroups.tranId.join("");
   const chequeNo = leftGroups.cheque.length ? clean(leftGroups.cheque.join(" ")) : null;
-  const narration = clean(leftGroups.remarks.join(" ")) || "TRANSACTION";
+  const narration = clean(leftGroups.remarks.join(" ")) || "";
 
   const descriptionParts = [tranId];
   if (chequeNo) descriptionParts.push(`[Ref/Chq: ${chequeNo}]`);

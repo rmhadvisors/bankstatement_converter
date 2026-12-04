@@ -77,7 +77,7 @@ function parsePipeRow(entry) {
 
   return {
     date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo,
     withdrawal: debitItem ? Math.abs(debitItem.value) : null,
     deposit: creditItem ? Math.abs(creditItem.value) : null,
@@ -111,7 +111,7 @@ function parseSrNoRow(entry) {
 
   return {
     date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo: null,
     withdrawal: debitItem ? Math.abs(debitItem.value) : null,
     deposit: creditItem ? Math.abs(creditItem.value) : null,
@@ -137,7 +137,7 @@ function parseSnoRow(entry) {
 
   return {
     date,
-    particulars: clean(rest.filter((item) => item !== chequeItem).map((item) => item.text).join(" ")) || "TRANSACTION",
+    particulars: clean(rest.filter((item) => item !== chequeItem).map((item) => item.text).join(" ")) || "",
     chequeNo: chequeItem ? clean(chequeItem.text) : null,
     withdrawal: debit.value ? Math.abs(debit.value) : null,
     deposit: credit.value ? Math.abs(credit.value) : null,

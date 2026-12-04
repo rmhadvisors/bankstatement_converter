@@ -211,7 +211,7 @@ function parseUnionBankOcrTransactions(lines) {
 
     let particulars = joinWrappedText(before[a], anchor.inlineNarration);
     particulars = joinWrappedText(particulars, after[a]);
-    particulars = clean(particulars) || "TRANSACTION";
+    particulars = clean(particulars) || "";
 
     const delta = previousBalance === null ? null : roundMoney(anchor.balance - previousBalance);
     const withdrawal = delta !== null && delta < 0 ? anchor.amount : null;

@@ -80,7 +80,7 @@ function parseSocietySavingsCompact(lines) {
 
     return {
       date,
-      particulars: particulars || "TRANSACTION",
+      particulars: particulars || "",
       chequeNo: null,
       withdrawal: null,
       deposit: amounts[index] !== undefined ? roundMoney(amounts[index]) : null,

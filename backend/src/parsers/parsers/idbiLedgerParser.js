@@ -182,7 +182,7 @@ function parseIdbiLedgerTransactions(lines) {
           ? roundMoney(runningBalance - amount) === roundMoney(balance)
           : true;
 
-    const particulars = clean(particularsRaw) || "TRANSACTION";
+    const particulars = clean(particularsRaw) || "";
 
     transactions.push({
       date,
