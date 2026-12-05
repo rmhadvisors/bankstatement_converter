@@ -315,7 +315,7 @@ function isNoiseLine(line) {
   if (!text) return true;
   if (/^-{5,}$/.test(text)) return true;
   if (/^\*{5,}$/.test(text)) return true;
-  if (/^\d+$/.test(text)) return true;
+  if (/^\d{1,4}$/.test(text)) return true; // a page number; longer digit runs are references (TJSB UTR lines)
   if (/^\d+\s+of\s+\d+$/i.test(text)) return true;
   if (/^date\s+particulars/i.test(text)) return true;
   if (/^date\s+narration/i.test(text)) return true;
@@ -599,7 +599,7 @@ function parseTransactionLine(
 
   return {
     date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo,
     withdrawal,
     deposit,

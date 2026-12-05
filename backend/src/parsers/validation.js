@@ -1,5 +1,6 @@
 import { roundMoney } from "./parsers/common.js";
 import { describeGroup, findInsaneAmounts } from "./guards.js";
+import { completenessReasons } from "./completeness.js";
 
 function moneyOrNull(value) {
   if (value === null || value === undefined || value === "") return null;
@@ -482,6 +483,11 @@ function reviewStatus(statement) {
       if (Number.isFinite(printed[key]) && printed[key] !== count) reasons.push(`The statement prints ${printed[key]} ${label} but ${count} were read.`);
     }
   }
+  // Every printed word must reach the Excel; a row with no narration at all is never filled with a placeholder.
+  reasons.push(...completenessReasons(statement.completeness));
+  const blank = (statement.transactions || []).flatMap((row, index) => (!row.isSynthetic && !String(row.particulars ?? "").trim() ? [{ row: index + 1, amount: row.withdrawal || row.deposit || 0 }] : []));
+  if (blank.length) reasons.push(describeGroup("no narration was read; fill Particulars from the PDF", blank));
+
   // Parser-level checks against the statement's own summary (BCCB, Apna Sahakari, IDBI, ICICI ...).
   for (const log of statement.logs || []) {
     if (log.level === "error" && log.stage === "parse" && !reasons.includes(log.message)) reasons.push(log.message);

@@ -422,7 +422,7 @@ function parseBankOfBarodaSavingsTransactions(lines) {
 
     const row = {
       date: parseDate(dateMatch[1]),
-      particulars: clean(dateMatch[2]) || "TRANSACTION",
+      particulars: clean(dateMatch[2]) || "",
       chequeNo: null,
       withdrawal,
       deposit,
@@ -472,7 +472,7 @@ function parseBankOfBarodaTransactions(lines) {
 
     const row = {
       date,
-      particulars: narration || "TRANSACTION",
+      particulars: narration || "",
       chequeNo: null,
       withdrawal: assigned.withdrawal,
       deposit: assigned.deposit,
@@ -487,7 +487,7 @@ function parseBankOfBarodaTransactions(lines) {
 
   const classified = classifyByBalanceDelta(transactions);
   for (const row of classified) {
-    row.particulars = cleanBobNarration(row.particulars) || "TRANSACTION";
+    row.particulars = cleanBobNarration(row.particulars) || "";
     delete row.transactionAmount;
     delete row.transactionColumn;
   }

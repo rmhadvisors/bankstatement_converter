@@ -185,7 +185,7 @@ function extractNarrationBlocks(texts) {
     const particulars = clean(current.parts.join(" "));
     blocks.push({
       date: current.date,
-      particulars: particulars || "TRANSACTION",
+      particulars: particulars || "",
     });
     current = null;
   };
@@ -702,7 +702,7 @@ function extractInlineRows(rawTexts, openingBalance) {
 
     rows.push({
       date: current.date,
-      particulars: clean(current.parts.join(" ")) || "TRANSACTION",
+      particulars: clean(current.parts.join(" ")) || "",
       chequeNo: current.chequeNo,
       withdrawal: current.withdrawal,
       deposit: current.deposit,
@@ -940,7 +940,7 @@ function extractColumnarRows(lines, openingBalance) {
     rows.push({
       date: current.date,
       valueDate: current.valueDate || current.date,
-      particulars: clean(current.parts.join(" ")) || "TRANSACTION",
+      particulars: clean(current.parts.join(" ")) || "",
       chequeNo: current.chequeNo,
       withdrawal: current.withdrawal,
       deposit: current.deposit,

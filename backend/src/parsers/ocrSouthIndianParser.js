@@ -222,7 +222,7 @@ function assignAmountsToBlocks(blocks, withdrawals, deposits) {
 
     transactions.push({
       date: block.date,
-      particulars: particulars || "TRANSACTION",
+      particulars: particulars || "",
       chequeNo: null,
       withdrawal: withdrawal !== null ? roundMoney(withdrawal) : null,
       deposit: deposit !== null ? roundMoney(deposit) : null,
@@ -248,7 +248,7 @@ function buildTransactionsFromBalanceDeltas(blocks, balances) {
 
     transactions.push({
       date: block?.date || null,
-      particulars: clean(block?.lines.join(" ") || "TRANSACTION"),
+      particulars: clean(block?.lines.join(" ") || ""),
       chequeNo: null,
       withdrawal: delta < 0 ? roundMoney(Math.abs(delta)) : null,
       deposit: delta > 0 ? roundMoney(delta) : null,

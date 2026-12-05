@@ -239,7 +239,7 @@ function parseStream(lines) {
   return rows.map((row) => ({
     date: row.postDate,
     valueDate: row.valueDate,
-    particulars: clean(row.particularsParts.join(" ")) || "TRANSACTION",
+    particulars: clean(row.particularsParts.join(" ")) || "",
     chequeNo: row.chequeNo,
     withdrawal: row.debit,
     deposit: row.credit,

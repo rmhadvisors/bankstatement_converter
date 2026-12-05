@@ -136,7 +136,7 @@ function parseInlineRow(text) {
     sequence: Number(match[1]),
     date: parseDate(match[3]) || parseDate(match[2]),
     valueDate: parseDate(match[2]) || parseDate(match[3]),
-    particulars: clean(match[4]) || "TRANSACTION",
+    particulars: clean(match[4]) || "",
     chequeNo: clean(match[5]) || null,
     withdrawal: withdrawal > 0 ? withdrawal : null,
     deposit: deposit > 0 ? deposit : null,
@@ -219,7 +219,7 @@ function extractNarrationCandidates(texts) {
     );
     candidates.push({
       date: current.date,
-      particulars: particulars || "TRANSACTION",
+      particulars: particulars || "",
     });
     current = null;
   };
@@ -302,7 +302,7 @@ function parseVvsbTransactions(lines) {
 
     transactions.push({
       date: narration.date || null,
-      particulars: narration.particulars || "TRANSACTION",
+      particulars: narration.particulars || "",
       chequeNo: null,
       withdrawal,
       deposit,

@@ -49,7 +49,8 @@ function parseAxisReportTransactions(lines) {
   let row = null;
 
   const finish = () => {
-    if (row?.date) transactions.push({ ...row, particulars: clean(row.particulars.join(" ")) || "TRANSACTION" });
+    // The Branch Name (SOL) column has no Excel column of its own: it follows the narration.
+    if (row?.date) transactions.push({ ...row, particulars: clean([...row.particulars, ...row.branch].join(" ")), branch: undefined });
     row = null;
   };
 
@@ -68,6 +69,7 @@ function parseAxisReportTransactions(lines) {
     const particulars = items.filter((item) => item.x >= columns.particulars - 2 && item.x < columns.amount - 2).map((item) => item.text);
     const money = items.filter((item) => item.x >= columns.amount - 2 && item.x < columns.cheque - 2).map((item) => clean(item.text));
     const cheque = items.filter((item) => item.x >= columns.cheque - 2 && item.x < columns.branch - 2).map((item) => clean(item.text));
+    const branch = items.filter((item) => item.x >= columns.branch - 2).map((item) => item.text);
 
     const flagIndex = money.findIndex((value) => /^(?:CR|DR)$/i.test(value));
     if (flagIndex > 0 && AMOUNT.test(money[flagIndex - 1]) && AMOUNT.test(money[flagIndex + 1] || "")) {
@@ -78,6 +80,7 @@ function parseAxisReportTransactions(lines) {
         sequence: transactions.length + 1,
         date: null,
         particulars: [],
+        branch: [],
         chequeNo: cheque.find((value) => /^\d+$/.test(value)) || null,
         withdrawal: isCredit ? null : amount,
         deposit: isCredit ? amount : null,
@@ -89,6 +92,7 @@ function parseAxisReportTransactions(lines) {
     // "2 01/08/2026 01/08/2026": S.NO, transaction date, value date.
     if (lead.length >= 2 && /^\d+$/.test(lead[0]) && !row.date) row.date = parseDate(lead[1]);
     row.particulars.push(...particulars);
+    row.branch.push(...branch);
   }
   finish();
 

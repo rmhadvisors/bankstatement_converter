@@ -67,7 +67,7 @@ function parseRow(entry) {
 
   return {
     date,
-    particulars: narration || "TRANSACTION",
+    particulars: narration || "",
     chequeNo: reference || branch || null,
     withdrawal,
     deposit,

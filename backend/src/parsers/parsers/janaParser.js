@@ -104,7 +104,7 @@ function parseDateRow(dateRow, rows) {
 
   return {
     date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo: chequeNo || null,
     withdrawal: withdrawal && withdrawal !== 0 ? roundMoney(withdrawal) : null,
     deposit: deposit && deposit !== 0 ? roundMoney(deposit) : null,

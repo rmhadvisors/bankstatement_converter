@@ -443,7 +443,7 @@ function parseCarriedForwardBlock(block) {
 
   const particulars =
     clean([normalizeNarrationLine(recovered.remainder), ...continuationLines.map(normalizeNarrationLine)].filter(Boolean).join(" ")) ||
-    "TRANSACTION";
+    "";
 
   return {
     date: null,
@@ -535,7 +535,7 @@ function parseBlock(block) {
   // amount/balance digits into Particulars a second time on top of narrationHead already having them.
   const particulars = clean(
     [typeCode ? typeCode.label : null, narrationHead, ...continuationLines.map(normalizeNarrationLine)].filter(Boolean).join(" "),
-  ) || "TRANSACTION";
+  ) || "";
 
   const direction = typeCode ? typeCode.direction : "credit";
 

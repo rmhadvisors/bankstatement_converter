@@ -120,7 +120,7 @@ function parsePnbRow(entry, columns, sequence) {
   return {
     sequence,
     date,
-    particulars: remarks || "TRANSACTION",
+    particulars: remarks || "",
     chequeNo: null,
     withdrawal: type === "DR" ? amount : null,
     deposit: type === "CR" ? amount : null,
@@ -353,7 +353,7 @@ function parsePnbTranDateTransactions(lines) {
   }
 
   return {
-    transactions: transactions.map((row) => ({ ...row, particulars: row.particulars || "TRANSACTION" })),
+    transactions: transactions.map((row) => ({ ...row, particulars: row.particulars || "" })),
     printedTotals: parseGrandTotals(lines),
   };
 }

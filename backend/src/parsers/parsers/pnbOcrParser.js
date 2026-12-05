@@ -149,7 +149,7 @@ function parsePnbOcrTransactions(lines) {
 
     transactions.push({
       date,
-      particulars: clean(remarks) || "TRANSACTION",
+      particulars: clean(remarks) || "",
       chequeNo: instrumentId || null,
       withdrawal: type === "DR" ? amount : null,
       deposit: type === "CR" ? amount : null,

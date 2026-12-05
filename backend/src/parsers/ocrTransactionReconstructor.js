@@ -219,7 +219,7 @@ function buildTransaction(text, amounts, { txnDate, valueDate, dateSpans, hadCor
     date: txnDate,
     txnDate,
     valueDate,
-    particulars: clean(remainder) || "TRANSACTION",
+    particulars: clean(remainder) || "",
     chequeNo,
     // When Cr/Dr wasn't legible, default to crediting the amount; correctDebitCreditByBalance
     // (run over the whole transaction list afterwards) reassigns debit/credit from the actual

@@ -97,7 +97,7 @@ function parseTransactionLine(text, pendingNarration, previousBalance, sequence)
   return {
     sequence,
     date,
-    particulars: clean([...pendingNarration, lineNarration].join(" ")) || "TRANSACTION",
+    particulars: clean([...pendingNarration, lineNarration].join(" ")) || "",
     chequeNo: null,
     withdrawal,
     deposit,

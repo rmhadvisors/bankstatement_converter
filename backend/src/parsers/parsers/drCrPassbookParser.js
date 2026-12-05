@@ -342,7 +342,7 @@ function parseDrCrPassbook(lines) {
     if (index > 0 && !same(row.previous, ordered[index - 1].balance)) issues.push(`does not continue from the previous balance (a page may be missing): ${label}`);
     return {
       date: row.chosen,
-      particulars: row.particulars || "TRANSACTION",
+      particulars: row.particulars || "",
       chequeNo: row.cheque,
       withdrawal: row.delta < 0 ? Math.abs(row.delta) : null,
       deposit: row.delta > 0 ? row.delta : null,

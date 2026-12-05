@@ -164,7 +164,7 @@ function parseRow(entry, period, columns, previousBalance) {
 
   return {
     date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo: null,
     withdrawal,
     deposit,

@@ -98,7 +98,7 @@ function parseUnionBankRow(text, previousBalance) {
   return {
     date,
     valueDate: date,
-    particulars: particulars || "TRANSACTION",
+    particulars: particulars || "",
     chequeNo,
     withdrawal,
     deposit,

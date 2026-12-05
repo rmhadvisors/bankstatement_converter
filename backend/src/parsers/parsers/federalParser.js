@@ -149,7 +149,7 @@ function classifyByBalance(amount, balance, previousBalance) {
 }
 
 function compactParticulars(parts) {
-  return clean(parts.filter(Boolean).join(" ")) || "TRANSACTION";
+  return clean(parts.filter(Boolean).join(" ")) || "";
 }
 
 function isLikelyNextTransactionPrefix(text) {

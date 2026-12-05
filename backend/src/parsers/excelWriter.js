@@ -468,10 +468,10 @@ function populateStatementWorkbook(workbook, statement) {
   if (statement.review?.status === "needs_review") addReviewSheet(workbook, statement.review.reasons);
 }
 
-// A statement that doesn't reconcile gets a "Review Required" sheet, opened first, listing why.
+// A statement that needs review (does not reconcile, or printed text is missing) gets a "Review Required" sheet, opened first, listing why.
 function addReviewSheet(workbook, reasons) {
   const sheet = workbook.addWorksheet("Review Required", { properties: { tabColor: { argb: "FFFF0000" } } });
-  const title = sheet.addRow(["NEEDS REVIEW: this statement does not reconcile. Check these problems against the PDF before using the data."]);
+  const title = sheet.addRow(["NEEDS REVIEW: check these problems against the PDF before using the data."]);
   title.font = { name: "Calibri", size: 14, bold: true, color: { argb: "FFC00000" } };
   title.getCell(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } };
   reasons.forEach((reason, index) => sheet.addRow([`${index + 1}. ${reason}`]));

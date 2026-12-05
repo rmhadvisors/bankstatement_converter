@@ -313,7 +313,7 @@ function parseBankOfBarodaWorldAppTransactions(lines) {
     serialNo: row.isOpeningBalance ? 0 : row.serialNo,
     transactionDate: row.transactionDate,
     valueDate: row.valueDate,
-    particulars: row.isOpeningBalance ? "Opening Balance" : clean(row.particularsParts.join(" ")) || "TRANSACTION",
+    particulars: row.isOpeningBalance ? "Opening Balance" : clean(row.particularsParts.join(" ")) || "",
     chequeNo: row.chequeNo,
     debit: row.debit,
     credit: row.credit,

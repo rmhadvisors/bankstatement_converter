@@ -12,6 +12,7 @@ import { extractPdf } from "./pdfExtractor.js";
 import { extractPdfLocally, extractScannedFile } from "./ocrExtractor.js";
 import { runPdfContentPreflight } from "./pdfPreflight.js";
 import { buildValidationReport, reviewStatus } from "./validation.js";
+import { checkCompleteness, completenessReasons } from "./completeness.js";
 import { roundMoney } from "./parsers/common.js";
 import { isBccbJune2026Statement, buildBccbJune2026Accounts } from "./verifiedStatements/bccbJune2026.js";
 import { isCreditCardStatement } from "../creditcard/ccDetector.js";
@@ -317,12 +318,20 @@ async function convertPdfToStatement(filePath, options = {}) {
     }
   }
 
+  if (extraction.source === "pdf") statement.completeness = checkCompleteness(statement, extraction.lines);
   statement.review = reviewStatus(statement);
   return statement;
 }
 
 // Errors Gemini could not fix: not a bank statement, locked, or nothing readable on the pages.
 const NO_AI_ERRORS = new Set(["CREDIT_CARD_STATEMENT", "PASSWORD_REQUIRED", "INVALID_PASSWORD", "PDF_NO_READABLE_CONTENT", "PDF_PREFLIGHT_OPEN_TOO_SLOW"]);
+
+// The rows reconcile (balance chain and printed totals) and the only problem is printed text missing from the Excel:
+// an AI re-read would not change the amounts, so it is not paid for; the Review sheet lists the missing text.
+function onlyTextMissing(statement) {
+  const reasons = statement?.review?.reasons ?? [];
+  return statement?.reconciliation?.status === "PASS" && reasons.length > 0 && reasons.length === completenessReasons(statement.completeness).length;
+}
 
 // BANK_AI_FALLBACK: when the normal read fails, finds no rows or ends needs_review (never when it is ok), Gemini
 // reads the pages. Its result replaces the normal one only if it reconciles, or if there was no normal result.
@@ -337,7 +346,13 @@ async function convertStatement(filePath, options = {}) {
   }
   const ai = options.ai || {};
   let aiNote = null; // why the AI reader did not help: shown on the Review sheet instead of failing silently
-  const wanted = failure ? !NO_AI_ERRORS.has(failure.code) : !statement.accounts && statement.review?.status !== "ok";
+  const textOnly = !failure && onlyTextMissing(statement);
+  if (textOnly) {
+    const message = `Rows reconcile but ${statement.completeness.missing.length} line(s) of printed text are missing from the Excel: marked NEEDS REVIEW, AI reader not called.`;
+    console.warn(`[completeness] ${message}`);
+    statement.logs?.push({ level: "warn", stage: "validation", message });
+  }
+  const wanted = failure ? !NO_AI_ERRORS.has(failure.code) : !statement.accounts && statement.review?.status !== "ok" && !textOnly;
   if (wanted && !options.password && !(ai.enabled ?? aiFallbackEnabled())) aiNote = "The AI reader is switched off on this server (needs BANK_AI_FALLBACK=true and Vertex or GEMINI_BILLING_CONFIRMED=true plus a key, then a restart), so this is the plain OCR result.";
   if (wanted && !options.password && (ai.enabled ?? aiFallbackEnabled())) {
     try {
@@ -410,4 +425,4 @@ async function convertPdfToExcelFile(filePath, outputPath, options = {}) {
   return statement;
 }
 
-export { convertPdfToStatement, convertPdfToExcelBuffer, convertPdfToExcelFile, verifyWorkbookBuffer };
+export { convertPdfToStatement, convertPdfToExcelBuffer, convertPdfToExcelFile, verifyWorkbookBuffer, onlyTextMissing };
