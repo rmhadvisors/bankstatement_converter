@@ -59,7 +59,7 @@ export const hdfc = {
       "25/02/2024 BIGBASKET MUMBAI 8 1,500.00",
       "Reward Points Summary",
       "Opening Balance Earned Redeemed Closing Balance",
-      "01/03/2024 BONUS POINTS CREDITED 500.00",
+      "01/03/2024 BONUS POINTS CREDITED 500", // points, never paise
       "Important Messages",
       "Pay your dues on time to avoid late payment charges of 1,300.00",
       "Page 2 of 2",
@@ -107,7 +107,7 @@ export const icici = {
     "07/03/2024 10234567894 CASHBACK CREDIT 500.00 CR",
     "09/03/2024 10234567895 APPLE.COM/BILL 10 USD 35.00 3,000.00",
     "EMI Offers for you",
-    "12/03/2024 CONVERT TO EMI AT 13% 25,000.00",
+    "CONVERT TO EMI AT 13% ON PURCHASES ABOVE 25,000.00",
   ]),
   expected: {
     issuer: "icici",

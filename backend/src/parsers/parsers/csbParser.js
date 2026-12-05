@@ -8,7 +8,7 @@ import { clean, parseAmount, roundMoney } from "./common.js";
 //   order. Exactly one of debit/credit is non-zero; anything else is reported and left out, never guessed.
 // - The first row "B/F ..." is the balance brought forward, not a transaction: it gives the opening balance.
 // - Details wrap below the row (a hard break after "-" or "|" is rejoined without a space). Page headers and
-//   footers sit outside the details column or are recognised notices; "END OF STATEMENT" ends the table.
+//   footers sit outside the details column or are recognised notices; "END OF STATEMENT" closes the open row.
 // - The box above the table prints Opening Balance | Total Debit | Total Credit | Closing Balance (no B/F in the credits).
 
 const ROW_START = /^(\d{2})-([A-Za-z]{3})-$/;
@@ -95,7 +95,11 @@ function parseCsbTransactions(lines) {
   for (const entry of lines) {
     const text = clean(entry.text || entry);
     if (!text) continue;
-    if (/^\*+\s*END OF STATEMENT/i.test(text)) break;
+    // Closes the open row; reading goes on (a merged file continues with the next statement).
+    if (/^\*+\s*END OF STATEMENT/i.test(text)) {
+      finish();
+      continue;
+    }
 
     const start = rowStart(entry);
     if (start) {

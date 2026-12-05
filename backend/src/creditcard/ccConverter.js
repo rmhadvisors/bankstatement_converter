@@ -11,7 +11,9 @@ import { isHdfcCardLayout, parseHdfcCard } from "./issuers/hdfcCard.js";
 import { isIciciCardLayout, parseIciciCard } from "./issuers/iciciCard.js";
 import { isSbiCardLayout, parseSbiCard } from "./issuers/sbiCard.js";
 import { isAxisCardLayout, parseAxisCard } from "./issuers/axisCard.js";
-import { isGenericCardLayout, parseGenericCard } from "./issuers/genericCard.js";
+import { extractSummary, isGenericCardLayout, parseGenericCard } from "./issuers/genericCard.js";
+import { checkCompleteness, completenessReasons } from "../parsers/completeness.js";
+import { buildPageReport, pageReportReasons, transactionTableLines } from "../parsers/pageReport.js";
 import { applyFallbackNotes, parseByHeaderColumns } from "./ccFallback.js";
 
 const ISSUER_PARSERS = [
@@ -78,12 +80,90 @@ async function extractCardText(filePath, password) {
 
 async function convertCreditCardStatement(filePath, { password = "" } = {}) {
   const extraction = await extractCardText(filePath, password);
-  return buildCardStatement(extraction.lines || [], extraction.text);
+  return buildCardStatement(extraction.lines || [], extraction.text, {
+    pageCount: extraction.pageCount,
+    textLayer: extraction.source === "pdf",
+  });
+}
+
+// Printed per-statement totals: summed when every statement prints them, else dropped.
+const STATEMENT_TOTALS = ["purchasesDebits", "otherDebits", "cashAdvance", "paymentsCredits", "otherCredits", "financeCharges"];
+const DAY_MS = 86400000;
+
+// Consecutive lines of one page (lines without a page number are one page).
+function pagesOf(lines) {
+  const pages = [];
+  for (const line of lines) {
+    const current = pages.at(-1);
+    if (current && current[0]?.pageNumber === line?.pageNumber) current.push(line);
+    else pages.push([line]);
+  }
+  return pages;
+}
+
+// A merged file holds several monthly statements. A page opens a new statement when it prints its own
+// summary (a total due and an opening/previous balance) with a different total due from the statement
+// being read: a header repeated on every page of one statement carries the same figures. End markers
+// and terms text split nothing; every page is read.
+// ponytail: two consecutive months with the identical total due are read as one statement; the
+// overall reconciliation (first opening + all rows = last total due) still holds.
+function splitStatements(lines) {
+  const parts = [];
+  for (const page of pagesOf(lines)) {
+    const { totalAmountDue: due, previousBalance } = extractSummary(page);
+    const opens = due !== undefined && previousBalance !== undefined;
+    const current = parts.at(-1);
+    if (!current || (opens && current.due !== undefined && due !== current.due)) {
+      parts.push({ due: opens ? due : undefined, lines: [...page] });
+    } else {
+      current.lines.push(...page);
+      if (opens) current.due ??= due;
+    }
+  }
+  return parts.map((part) => part.lines);
+}
+
+function parseStatements(lines, parse) {
+  const parts = splitStatements(lines).map((part) => parse(part));
+  if (parts.length === 1) return { ...parts[0], chainWarnings: [] };
+
+  const first = parts[0].summary;
+  const last = parts.at(-1).summary;
+  const summary = { ...first, ...last, previousBalance: first.previousBalance, periodFrom: first.periodFrom, periodTo: last.periodTo };
+  for (const key of STATEMENT_TOTALS) {
+    summary[key] = parts.every((p) => p.summary[key] !== undefined)
+      ? Math.round(parts.reduce((sum, p) => sum + p.summary[key], 0) * 100) / 100
+      : undefined;
+  }
+  // Each statement opens with the previous one's total due, about a month after it; otherwise a month is missing.
+  const chainWarnings = parts.slice(1).flatMap((p, k) => {
+    const before = parts[k].summary;
+    const warnings = [];
+    const due = before.totalAmountDue;
+    const open = p.summary.previousBalance;
+    if (due !== undefined && open !== undefined && Math.abs(due - open) > 0.01) {
+      warnings.push(`Statement ${k + 2} of ${parts.length} opens at ₹${open} but statement ${k + 1} closed at ₹${due}: a statement may be missing in between.`);
+    }
+    // The same field on both statements: one may print only a due date, the other only a statement date.
+    const key = ["paymentDueDate", "statementDate", "periodTo"].find((field) => before[field] && p.summary[field]);
+    const gap = key ? (p.summary[key] - before[key]) / DAY_MS : null;
+    if (gap !== null && gap > 40) {
+      warnings.push(`Statement ${k + 2} of ${parts.length} is ${Math.round(gap)} days after statement ${k + 1}: a month appears to be missing.`);
+    }
+    return warnings;
+  });
+  return {
+    summary,
+    transactions: parts.flatMap((p) => p.transactions),
+    emiSummary: parts.flatMap((p) => p.emiSummary ?? []),
+    statementCount: parts.length,
+    chainWarnings,
+  };
 }
 
 // Everything after text extraction: classify, parse, de-duplicate, verify, reconcile. Separate so
 // tests can feed it extracted (redacted) lines without the PDF.
-function buildCardStatement(lines, text = linesToText(lines)) {
+function buildCardStatement(lines, text = linesToText(lines), { pageCount = 0, textLayer = false } = {}) {
   const kind = classifyStatement(text);
   if (kind !== "credit_card") {
     throw ccError(
@@ -96,7 +176,7 @@ function buildCardStatement(lines, text = linesToText(lines)) {
 
   const issuer = detectIssuer(text);
   const parser = ISSUER_PARSERS.find((candidate) => candidate.isLayout(lines));
-  const parsed = parser.parse(lines);
+  const parsed = parseStatements(lines, parser.parse);
   const { summary, emiSummary } = parsed;
   let transactions = parsed.transactions;
 
@@ -132,12 +212,30 @@ function buildCardStatement(lines, text = linesToText(lines)) {
   const runningBalance = checkRunningBalance(summary, deduped.transactions);
   const reconciliation = reconcile(summary, deduped.transactions, runningBalance);
   if (fallback?.rows.length) applyFallbackNotes(reconciliation, fallback);
+  reconciliation.warnings.push(...parsed.chainWarnings);
+
+  // Every page accounted for, and (text PDFs) every printed word of a transaction row in the Excel.
+  const pageReport = buildPageReport(lines, deduped.transactions, pageCount);
+  const completeness = textLayer ? checkCompleteness(
+        // The workbook prints EMI eligibility as the statement does ("Convert").
+        { transactions: deduped.transactions.map((row) => (row.emiEligible ? { ...row, emi: "Convert" } : row)), reconciliation },
+        transactionTableLines(lines),
+      ) : { missing: [] };
+  const reasons = [...pageReportReasons(pageReport), ...completenessReasons(completeness)];
+  if (reasons.length) {
+    reconciliation.status = "NEEDS REVIEW";
+    reconciliation.warnings.push("Some pages or printed text did not reach the Excel: see the Review Required sheet.");
+  }
   return {
     summary,
     transactions: deduped.transactions,
     emiSummary,
     duplicatesRemoved: deduped.removed,
+    statementCount: parsed.statementCount ?? 1,
     reconciliation,
+    pageReport,
+    completeness,
+    review: { status: reasons.length ? "needs_review" : "ok", reasons },
   };
 }
 

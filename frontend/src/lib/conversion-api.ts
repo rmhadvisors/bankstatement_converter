@@ -183,7 +183,7 @@ function readReviewHeaders(response: Response): Pick<BankConvertResult, "reviewS
   return { reviewStatus, reviewReasons, aiAssisted: response.headers.get("x-ai-assisted") === "true" };
 }
 
-export type ReconciliationStatus = "OK" | "MISMATCH" | "UNVERIFIED";
+export type ReconciliationStatus = "OK" | "MISMATCH" | "UNVERIFIED" | "NEEDS REVIEW";
 
 export type CreditCardConvertResult = ApiConvertResult & {
   reconciliationStatus: ReconciliationStatus;

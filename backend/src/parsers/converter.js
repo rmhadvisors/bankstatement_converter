@@ -13,6 +13,7 @@ import { extractPdfLocally, extractScannedFile } from "./ocrExtractor.js";
 import { runPdfContentPreflight } from "./pdfPreflight.js";
 import { buildValidationReport, reviewStatus } from "./validation.js";
 import { checkCompleteness, completenessReasons } from "./completeness.js";
+import { buildPageReport, pageReportLog } from "./pageReport.js";
 import { roundMoney } from "./parsers/common.js";
 import { isBccbJune2026Statement, buildBccbJune2026Accounts } from "./verifiedStatements/bccbJune2026.js";
 import { isCreditCardStatement } from "../creditcard/ccDetector.js";
@@ -319,6 +320,9 @@ async function convertPdfToStatement(filePath, options = {}) {
   }
 
   if (extraction.source === "pdf") statement.completeness = checkCompleteness(statement, extraction.lines);
+  // Every page is accounted for: rows read from it, or why it holds none. Unread pages fail the review.
+  statement.pageReport = buildPageReport(extraction.lines, statement.transactions, extraction.pageCount);
+  statement.logs?.push({ level: "info", stage: "validation", message: `Page report: ${pageReportLog(statement.pageReport)}` });
   statement.review = reviewStatus(statement);
   return statement;
 }

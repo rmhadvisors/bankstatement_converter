@@ -565,6 +565,7 @@ async function writeWorkbookFile(statement, outputPath) {
 }
 
 export {
+  addReviewSheet,
   buildWorkbookBuffer,
   writeWorkbookFile,
   buildMultiAccountWorkbookBuffer,

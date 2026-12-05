@@ -400,7 +400,6 @@ function parseIciciDetailedTransactions(lines) {
   let lastSeq = 0;
   let maxSeq = 0;
   let currentLines = null;
-  let stopped = false;
   // Balance-delta sign (not magnitude - see buildRow's self-heal note) decides Withdrawal vs.
   // Deposit; the footer's own Opening Bal seeds it so even the very first row can be classified.
   let previousBalance = footer.openingBalance;
@@ -445,12 +444,11 @@ function parseIciciDetailedTransactions(lines) {
     const text = clean(line.text || line);
     if (!text) continue;
 
+    // Closes the open row; reading goes on to the end of the file.
     if (isTerminalLine(text)) {
-      stopped = true;
       flush();
       continue;
     }
-    if (stopped) continue;
 
     if (isNoiseLine(text)) continue;
 

@@ -113,7 +113,7 @@ test("credit card workbook: styling, masking, formulas, By Card sheet", async ()
   await workbook.xlsx.load(await buildCreditCardWorkbookBuffer(statement));
   assert.deepEqual(
     workbook.worksheets.map((sheet) => sheet.name),
-    ["Transactions", "Summary", "By Card"],
+    ["Transactions", "Summary", "By Card", "Page Report"],
   );
 
   const sheet = workbook.getWorksheet("Transactions");

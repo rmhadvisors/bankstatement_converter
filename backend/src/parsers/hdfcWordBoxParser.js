@@ -311,7 +311,11 @@ function parseHdfcWordBoxStatement(extraction) {
         if (summaryPending) continue;
         // The footer only ends this page: the last transaction can continue on the next one.
         if (isFooterRow(text)) break;
-        if (/End of Statement/i.test(text)) break;
+        if (/End of Statement/i.test(text)) {
+          if (current) month.rows.push(current);
+          current = null;
+          continue;
+        }
         if (/Opening Balance\s*:|Current Account Details/i.test(text)) continue;
 
         const startWord = geometry.isStart(row);

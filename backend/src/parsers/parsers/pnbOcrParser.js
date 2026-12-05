@@ -89,7 +89,12 @@ function groupIntoBlocks(lines) {
   for (const line of lines) {
     const text = normalizeSpacedDates(clean(line.text || line));
     if (!text) continue;
-    if (isTerminalLine(text)) break;
+    // Closes the open row; later dated lines still start rows.
+    if (isTerminalLine(text)) {
+      if (current) blocks.push(current);
+      current = null;
+      continue;
+    }
     if (isHeaderFooterLine(text)) continue;
 
     if (DATE_LINE_START.test(text)) {

@@ -47,6 +47,7 @@ const RESUME_SECTION_RE =
   /transaction\s+details|(?:domestic|international)\s+transactions|^date\b.*\b(?:transactions?|description|details|particulars)\b.*\bamount\b/i;
 const CONTINUATION_NOISE_RE =
   /page\s*\d|statement|customer\s*care|www\.|https?:|@|gstin|toll[\s-]*free|continued|^date\b|\btotal\b|\blimit\b|\bdue\b|reward|card\s*(?:no|number|ending)/i;
+const END_MARKER_RE = /^\W*end\s+of\s+(?:the\s+)?(?:statement|transaction\s+summary)\W*$/i;
 const TYPE_WORD_RE = /^(?:debit|credit|dr|cr)$/i;
 // "Base: ₹523.81 | CGST (2.5%): ₹13.10" / "Principal: ₹4,010.00 | Interest: ₹415.25": label: amount
 // pairs printed under a transaction -- a breakdown of it, not a transaction of its own.
@@ -99,8 +100,6 @@ const COLUMN_FIELDS = [
 ];
 const LABEL_ALIGN = 15; // a wrapped (possibly centred) label line sits under its column's x
 const VALUE_ALIGN = 40; // a value (and its "r"/"₹" glyph) sits under its column label
-// Everything after this is terms, schedules of charges and worked examples -- never statement data.
-const END_OF_STATEMENT_RE = /\*{2,}\s*end\s+of\s+(?:statement|transaction\s+summary)\s*\*{2,}/i;
 // Boilerplate blocks whose numbers ("Rs. 25000.00", "3.75% p.m.") must not feed summary fields.
 const BOILERPLATE_RE =
   /important\s+(?:message|information)|schedule\s+of\s+charges|terms\s*(?:and|&)\s*conditions|finance\s+charge\s+calculation|minimum\s+amount\s+due\s+calculation/i;
@@ -472,8 +471,10 @@ function parseTransactionLine(text, options = {}, layout = {}, allowEmpty = fals
   const usable = /[A-Za-z]/.test(description) || (allowEmpty && description === "");
   if (!usable || NOT_A_TRANSACTION_RE.test(description)) return null;
 
+  const time = match[1].match(/\d{1,2}:\d{2}(?::\d{2})?/)?.[0];
   return {
     date,
+    ...(time ? { time } : {}),
     postDate: match[2] ? parseCcDate(match[2]) : null,
     description,
     refNo,
@@ -536,9 +537,8 @@ function categoryColumn(line) {
   };
 }
 
-function parseCardStatement(allLines, options = {}) {
-  const end = allLines.findIndex((line) => END_OF_STATEMENT_RE.test(lineText(line)));
-  const lines = end === -1 ? allLines : allLines.slice(0, end);
+// Reads every line of every page: no end marker or terms text stops it (a merged file holds several statements).
+function parseCardStatement(lines, options = {}) {
   const summary = extractSummary(lines);
   const transactions = [];
   const emiSummary = [];
@@ -568,6 +568,11 @@ function parseCardStatement(allLines, options = {}) {
       last = null;
     }
     if (!text) continue;
+    // "** End of Statement **" closes the open row and is never narration; reading goes on.
+    if (END_MARKER_RE.test(text)) {
+      last = null;
+      continue;
+    }
 
     if (RESUME_SECTION_RE.test(text)) {
       section = null;
@@ -611,7 +616,10 @@ function parseCardStatement(allLines, options = {}) {
       }
       continue;
     }
-    if (section === "ignore") continue;
+    // Terms or messages skip only their own text: a dated line with an amount after them is a
+    // transaction again, so no text block can hide the rows that follow it.
+    if (section === "ignore" && !(LINE_DATE_RE.test(text) && AMOUNT_RE.test(text))) continue;
+    if (section === "ignore") section = null;
 
     // A merchant category column is cut out by x before the row is read, so multi-word categories
     // ("CLOTH STORES") never end up in the description.

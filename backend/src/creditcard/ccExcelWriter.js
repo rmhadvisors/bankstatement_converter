@@ -1,4 +1,6 @@
 import ExcelJS from "exceljs";
+import { addReviewSheet } from "../parsers/excelWriter.js";
+import { addPageReportSheet } from "../parsers/pageReport.js";
 import { maskCard, roundMoney } from "./ccCommon.js";
 
 const FONT = "Arial";
@@ -36,6 +38,12 @@ function txnColumns(transactions) {
     { header: printed ? "Balance" : "Balance (computed)", key: "balance", width: 18 },
     { header: "Foreign Amt", key: "foreignAmount", width: 13 },
     { header: "Currency", key: "foreignCurrency", width: 10 },
+    // The time printed beside the date ("14/02/2024 13:22:05"), when the statement has one.
+    ...(transactions.some((row) => row.time) ? [{ header: "Time", key: "time", width: 10 }] : []),
+    // IDFC's "EMI Eligibility" column, as printed ("Convert").
+    ...(transactions.some((row) => row.emiEligible)
+      ? [{ header: "EMI Eligibility", key: "emi", width: 15 }]
+      : []),
     ...(transactions.some((row) => row.details)
       ? [{ header: "Details", key: "details", width: 60 }]
       : []),
@@ -167,6 +175,8 @@ function addTransactionsSheet(workbook, statement) {
           },
       foreignAmount: row.foreignAmount ?? null,
       foreignCurrency: row.foreignCurrency || "",
+      time: row.time || "",
+      emi: row.emiEligible ? "Convert" : "",
       details: row.details || "",
     });
     styleBodyRow(added, index + 1, TXN_COLUMNS.length);
@@ -408,6 +418,8 @@ async function buildCreditCardWorkbookBuffer(statement) {
   addSummarySheet(workbook, statement, ranges);
   addByCardSheet(workbook, statement.transactions);
   addEmiSheet(workbook, statement.emiSummary);
+  addPageReportSheet(workbook, statement.pageReport);
+  if (statement.review?.status === "needs_review") addReviewSheet(workbook, statement.review.reasons);
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
