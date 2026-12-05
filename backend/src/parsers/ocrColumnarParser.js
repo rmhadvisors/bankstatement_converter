@@ -113,9 +113,10 @@ function extractColumnSections(lines) {
 
   for (const text of texts) {
     if (/^Statement Summary\b/i.test(text) || /^\*+\s*END OF STATEMENT/i.test(text)) {
+      // Closes the section; a later column header opens the next one.
       if (current) sections.push(current);
       current = null;
-      break;
+      continue;
     }
 
     const header = headerMap.find(([, pattern]) => pattern.test(text));

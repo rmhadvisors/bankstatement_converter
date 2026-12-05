@@ -1,6 +1,7 @@
 import { roundMoney } from "./parsers/common.js";
 import { describeGroup, findInsaneAmounts } from "./guards.js";
 import { completenessReasons } from "./completeness.js";
+import { pageReportReasons } from "./pageReport.js";
 
 function moneyOrNull(value) {
   if (value === null || value === undefined || value === "") return null;
@@ -484,6 +485,7 @@ function reviewStatus(statement) {
     }
   }
   // Every printed word must reach the Excel; a row with no narration at all is never filled with a placeholder.
+  reasons.push(...pageReportReasons(statement.pageReport));
   reasons.push(...completenessReasons(statement.completeness));
   const blank = (statement.transactions || []).flatMap((row, index) => (!row.isSynthetic && !String(row.particulars ?? "").trim() ? [{ row: index + 1, amount: row.withdrawal || row.deposit || 0 }] : []));
   if (blank.length) reasons.push(describeGroup("no narration was read; fill Particulars from the PDF", blank));

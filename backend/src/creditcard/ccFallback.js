@@ -21,7 +21,6 @@ const DATED_ROW = new RegExp(String.raw`^(${DATE_SRC})\s+(.+)$`, "i");
 const LOOSE_DATE = /^\d{1,2}[ ./-][A-Za-z0-9]{2,9}[ ./,'’-]+[A-Za-z0-9']{2,5}\b/;
 const AMOUNT_ITEM = new RegExp(String.raw`^([-+])?(?:₹|Rs\.?|INR)?\s?([-+])?(${AMOUNT_NUMBER_SRC})(?:\s?(Cr|Dr)\.?)?$`, "i");
 const WORD_ITEM = /^(?:debit|credit|dr|cr)$/i;
-const END_OF_STATEMENT = /\*{2,}\s*end\s+of\s+(?:statement|transaction\s+summary)\s*\*{2,}/i;
 
 const sortedItems = (line) => [...(line.items ?? [])].sort((a, b) => a.x - b.x);
 
@@ -37,9 +36,7 @@ const nearest = (cells, x, names) => cells.filter((cell) => names.includes(cell.
 // -> { rows, headers, candidates, problems }
 //   rows: transactions in the shape genericCard.js produces; headers: the header cell texts of the first table header;
 //   candidates: dated-looking lines that carry an amount; problems: why some of them could not be read.
-function parseByHeaderColumns(allLines, { cardLast4 = null, cardHolder = null } = {}) {
-  const end = allLines.findIndex((line) => END_OF_STATEMENT.test(clean(line.text ?? "")));
-  const lines = end === -1 ? allLines : allLines.slice(0, end);
+function parseByHeaderColumns(lines, { cardLast4 = null, cardHolder = null } = {}) {
   const rows = [];
   const problems = [];
   let header = null;

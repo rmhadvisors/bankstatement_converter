@@ -38,6 +38,8 @@ await import("./creditcard/ccConverter.test.mjs");
 await import("./creditcard/hdfc45.test.mjs");
 await import("./creditcard/idfc.test.mjs");
 await import("./creditcard/axis.test.mjs");
+await import("./creditcard/merged-statements.test.mjs");
+await import("./creditcard/read-every-page.test.mjs");
 await import("./creditcard/server.test.mjs");
 await import("./creditcard/axis-apostrophe.test.mjs");
 await import("./creditcard/client-cards.test.mjs");

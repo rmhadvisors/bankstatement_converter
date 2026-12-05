@@ -107,7 +107,7 @@ test("HDFC 45-transaction sample: workbook columns, header block and sheets", as
   await workbook.xlsx.load((await converted).buffer);
   assert.deepEqual(
     workbook.worksheets.map((sheet) => sheet.name),
-    ["Transactions", "Summary", "EMI Summary"],
+    ["Transactions", "Summary", "EMI Summary", "Page Report"],
   );
 
   const sheet = workbook.getWorksheet("Transactions");

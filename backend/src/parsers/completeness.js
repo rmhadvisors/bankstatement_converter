@@ -9,7 +9,7 @@ import { parseAmount, parseDate } from "./parsers/common.js";
 // inside the output text (so wrapping and spacing never matter).
 const AMOUNT = /^[-+]?\(?[\d,]+\.\d{2}\)?(?:\s*(?:Cr|Dr))?$/i;
 // Compared letters-only, so "CHQ.NO.", "WITHDRAWAL(DR)" and "Withdrawls:" count too.
-const HEADER_WORD = /^(?:s|sno|sr|srno|txn|tran|transaction|date|value|posting|particulars|narration|description|details|remarks|chq|chqno|cheque|ref|refno|reference|no|number|debit|credit|withdrawals?|withdrawls?|deposits?|balance|amount|dr|cr|inr|branch|code|instrument|type|id|mode|opening|closing|total|count|page|name|ddmmyyyy)$/;
+const HEADER_WORD = /^(?:s|sno|sr|srno|txn|tran|transactions?|date|value|posting|particulars|narration|description|details|remarks|chq|chqno|cheque|ref|refno|reference|no|number|debit|credit|withdrawals?|withdrawls?|deposits?|balance|amount|dr|cr|inr|domestic|international|branch|code|instrument|type|id|mode|opening|closing|total|count|page|name|ddmmyyyy)$/;
 const FOOTER = /^(?:\d+\s+)?(?:page\s*(?:\d+|total)|transaction total|account summary|count|registered office|this is a (?:system|computer) generated|\*+\s*end of|-+\s*end of|carried forward|brought forward|continued|statement summary|(?:opening|closing|clr) ?bal(?:ance)?|b\/f|grand total|totals?)\b|^[-=_*]{5,}$/i;
 const MAX_REPORTED = 50;
 
