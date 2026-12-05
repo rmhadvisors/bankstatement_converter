@@ -408,6 +408,21 @@ function addEmiSheet(workbook, emiSummary = []) {
   });
 }
 
+// Dated lines that are not debits or credits (reward points, EMI offers): read, kept apart from the totals.
+function addOtherLinesSheet(workbook, otherLines = []) {
+  if (!otherLines.length) return;
+  const sheet = workbook.addWorksheet("Other Lines");
+  sheet.columns = [
+    { header: "Page", key: "page", width: 8 },
+    { header: "Section", key: "section", width: 50 },
+    { header: "Date", key: "date", width: 12, style: { numFmt: DATE_FORMAT } },
+    { header: "Description", key: "description", width: 48 },
+    { header: "Amount", key: "amount", width: 14, style: { numFmt: MONEY_FORMAT } },
+  ];
+  styleHeaderRow(sheet.getRow(1));
+  otherLines.forEach((line, index) => styleBodyRow(sheet.addRow(line), index, 5));
+}
+
 async function buildCreditCardWorkbookBuffer(statement) {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "Bank Statement Convertor";
@@ -418,6 +433,7 @@ async function buildCreditCardWorkbookBuffer(statement) {
   addSummarySheet(workbook, statement, ranges);
   addByCardSheet(workbook, statement.transactions);
   addEmiSheet(workbook, statement.emiSummary);
+  addOtherLinesSheet(workbook, statement.otherLines);
   addPageReportSheet(workbook, statement.pageReport);
   if (statement.review?.status === "needs_review") addReviewSheet(workbook, statement.review.reasons);
   return Buffer.from(await workbook.xlsx.writeBuffer());

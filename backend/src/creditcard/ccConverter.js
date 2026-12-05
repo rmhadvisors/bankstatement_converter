@@ -156,6 +156,7 @@ function parseStatements(lines, parse) {
     summary,
     transactions: parts.flatMap((p) => p.transactions),
     emiSummary: parts.flatMap((p) => p.emiSummary ?? []),
+    otherLines: parts.flatMap((p) => p.otherLines ?? []),
     statementCount: parts.length,
     chainWarnings,
   };
@@ -215,10 +216,12 @@ function buildCardStatement(lines, text = linesToText(lines), { pageCount = 0, t
   reconciliation.warnings.push(...parsed.chainWarnings);
 
   // Every page accounted for, and (text PDFs) every printed word of a transaction row in the Excel.
-  const pageReport = buildPageReport(lines, deduped.transactions, pageCount);
+  // Other lines (points, offers) are read, so their pages are not unread; they never enter the totals.
+  const otherLines = parsed.otherLines ?? [];
+  const pageReport = buildPageReport(lines, deduped.transactions, pageCount, otherLines);
   const completeness = textLayer ? checkCompleteness(
         // The workbook prints EMI eligibility as the statement does ("Convert").
-        { transactions: deduped.transactions.map((row) => (row.emiEligible ? { ...row, emi: "Convert" } : row)), reconciliation },
+        { transactions: [...deduped.transactions.map((row) => (row.emiEligible ? { ...row, emi: "Convert" } : row)), ...otherLines], reconciliation },
         transactionTableLines(lines),
       ) : { missing: [] };
   const reasons = [...pageReportReasons(pageReport), ...completenessReasons(completeness)];
@@ -232,6 +235,7 @@ function buildCardStatement(lines, text = linesToText(lines), { pageCount = 0, t
     emiSummary,
     duplicatesRemoved: deduped.removed,
     statementCount: parsed.statementCount ?? 1,
+    otherLines,
     reconciliation,
     pageReport,
     completeness,

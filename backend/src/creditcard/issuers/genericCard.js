@@ -41,6 +41,11 @@ const REF_RE = /\b(?:Ref(?:erence)?\.?\s*(?:No\.?|#|Number)?|ARN)\s*[:#]?\s*([A-
 // a transaction like "BONUS REWARD POINTS 500.00" is still a transaction.
 const IGNORE_SECTION_RE =
   /reward\s*points?\b|points?\s+summary|EMI\s*(?:schedule|offers?|plans?\s+available)|eligible\s+for\s+EMI|important\s+(?:messages?|information|notes?)|terms\s*(?:and|&)\s*conditions|schedule\s+of\s+charges|offers?\s+for\s+you|know\s+your\s+card|payment\s+remittance|remittance\s+coupon|payment\s+modes|your\s+card\s+information|^(?:yours\s+)?sincerely\b/i;
+// Tables whose dated lines are not debits or credits: reward points and EMI offers. The amount is in
+// their points/offer column, not the transaction table's amount column.
+const OTHER_SECTION_RE =
+  /reward\s*points?\b|points?\s+summary|EMI\s*(?:schedule|offers?|plans?\s+available)|eligible\s+for\s+EMI|offers?\s+for\s+you/i;
+const MONEY_MARKER_RE = /\b(?:dr|cr|debit|credit)\.?$/i;
 const EMI_SECTION_RE =
   /EMI\s*\/?\s*(?:installment|instalment)?\s*summary|(?:installment|instalment)\s+summary/i;
 const RESUME_SECTION_RE =
@@ -544,7 +549,9 @@ function parseCardStatement(lines, options = {}) {
   const emiSummary = [];
   let card = { last4: summary.cardLast4 ?? null, holder: summary.cardHolder ?? null };
   let layout = { balance: false, type: false };
-  let section = null; // null = transactions, "ignore", or "emi"
+  let section = null; // null = transactions, "ignore", "other" (points/offers) or "emi"
+  let sectionText = "";
+  const otherLines = [];
   let page;
   let last = null;
   let lastEmiOpen = false;
@@ -591,7 +598,8 @@ function parseCardStatement(lines, options = {}) {
       continue;
     }
     if (!LINE_DATE_RE.test(text) && (EMI_SECTION_RE.test(text) || IGNORE_SECTION_RE.test(text))) {
-      section = EMI_SECTION_RE.test(text) ? "emi" : "ignore";
+      section = EMI_SECTION_RE.test(text) ? "emi" : OTHER_SECTION_RE.test(text) ? "other" : "ignore";
+      sectionText = text;
       last = null;
       lastEmiOpen = false;
       continue;
@@ -618,6 +626,28 @@ function parseCardStatement(lines, options = {}) {
     }
     // Terms or messages skip only their own text: a dated line with an amount after them is a
     // transaction again, so no text block can hide the rows that follow it.
+    // Under a points/offer table a dated line with an amount is read into "Other lines" (not a debit or
+    // credit); with a Dr/Cr marker it is money printed under the heading and is a transaction.
+    // ponytail: decided by the table the line sits in plus the marker, not by x-position against the
+    // amount column; a points row printed with "Dr"/"Cr" would be read as a transaction.
+    if (section === "other") {
+      if (!(LINE_DATE_RE.test(text) && AMOUNT_RE.test(text))) {
+        sectionText = clean(`${sectionText} ${text}`); // the table's column header words go with it
+        continue;
+      }
+      if (!MONEY_MARKER_RE.test(text)) {
+        const row = parseTransactionLine(text, {}, {});
+        otherLines.push({
+          page: pageNumber,
+          section: sectionText,
+          date: row?.date ?? null,
+          description: row ? row.description : text,
+          amount: row?.amount ?? null,
+        });
+        continue;
+      }
+      // Falls through to be read as a transaction; the table stays open for the lines after it.
+    }
     if (section === "ignore" && !(LINE_DATE_RE.test(text) && AMOUNT_RE.test(text))) continue;
     if (section === "ignore") section = null;
 
@@ -716,7 +746,7 @@ function parseCardStatement(lines, options = {}) {
     last = null;
   }
 
-  return { summary, transactions: transactions.map(finalize), emiSummary };
+  return { summary, transactions: transactions.map(finalize), emiSummary, otherLines };
 }
 
 const isGenericCardLayout = () => true;

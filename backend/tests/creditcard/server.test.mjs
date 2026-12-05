@@ -145,7 +145,7 @@ describe("credit card + bank HTTP routes", () => {
   });
 
   // Correct password -> workbook; wrong -> WRONG_PASSWORD; none -> PASSWORD_REQUIRED (never a 500).
-  async function assertPasswordFlow(filePath, password, expectedCount, expectedStatus = "OK") {
+  async function assertPasswordFlow(filePath, password, expectedCount) {
     const run = async (attempt) => {
       const submit = await upload("/api/credit-card/convert", filePath, "locked.pdf", attempt);
       return waitForJob("/api/credit-card/convert", (await submit.json()).jobId);
@@ -154,7 +154,7 @@ describe("credit card + bank HTTP routes", () => {
     const ok = await run(password);
     assert.equal(ok.status, 200);
     assert.equal(ok.headers.get("x-transaction-count"), String(expectedCount));
-    assert.equal(ok.headers.get("x-reconciliation-status"), expectedStatus);
+    assert.equal(ok.headers.get("x-reconciliation-status"), "OK");
     await ok.arrayBuffer();
 
     for (const [attempt, code] of [
@@ -168,10 +168,7 @@ describe("credit card + bank HTTP routes", () => {
   }
 
   test("server: password-protected card statement (synthetic fixture)", () =>
-    // The locked PDF predates the fixture printing reward points without paise: its dated
-    // "BONUS POINTS CREDITED 500.00" line is read as a row too (no section may skip a dated amount),
-    // so the totals are off by 500.00 and the file is flagged instead of silently dropping the line.
-    assertPasswordFlow(lockedSyntheticPdf, "AKAS1203", cards.hdfc.expected.count + 1, "NEEDS REVIEW"));
+    assertPasswordFlow(lockedSyntheticPdf, "AKAS1203", cards.hdfc.expected.count));
 
   // The real IDFC statement is customer data, so it lives only in the gitignored backend/tmp/ and
   // its password comes from the environment (e.g. backend/.env, also gitignored).

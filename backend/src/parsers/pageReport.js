@@ -13,8 +13,11 @@ const SUMMARY_RE = /summary|total\s+(?:amount|payment)\s+due|minimum\s+(?:amount
 const cents = (value) => Math.abs(Math.round(value * 100));
 const amountsIn = (text) => [...String(text).matchAll(AMOUNT_RE)].map((match) => cents(Number(match[0].replace(/,/g, ""))));
 
-function buildPageReport(lines = [], transactions = [], pageCount = 0) {
-  const output = new Set(transactions.flatMap((row) => Object.values(row).filter((v) => typeof v === "number" && Number.isFinite(v) && v !== 0).map(cents)));
+// otherLines: dated lines that are not debits or credits (reward points, EMI offers), read into their own sheet.
+function buildPageReport(lines = [], transactions = [], pageCount = 0, otherLines = []) {
+  const amountsOf = (rows) => new Set(rows.flatMap((row) => Object.values(row).filter((v) => typeof v === "number" && Number.isFinite(v) && v !== 0).map(cents)));
+  const output = amountsOf(transactions);
+  const other = amountsOf(otherLines.map(({ amount }) => ({ amount })));
   const pages = new Map();
   for (const line of lines) {
     if (!Number.isInteger(line?.pageNumber)) continue;
@@ -27,9 +30,12 @@ function buildPageReport(lines = [], transactions = [], pageCount = 0) {
     const dated = texts.filter((text) => DATE_START_RE.test(text));
     const candidates = dated.filter((text) => amountsIn(text).length);
     const read = candidates.filter((text) => amountsIn(text).some((value) => output.has(value)));
+    const others = candidates.filter((text) => !read.includes(text) && amountsIn(text).some((value) => other.has(value)));
     if (candidates.length) {
-      report.push(read.length
-        ? { page, kind: "transactions", rows: read.length, note: read.length < candidates.length ? `${candidates.length - read.length} dated line(s) with amounts matched no row` : "" }
+      const unmatched = candidates.length - read.length - others.length;
+      const note = [others.length && `${others.length} other line(s), not debits or credits`, unmatched && `${unmatched} dated line(s) with amounts matched no row`].filter(Boolean).join("; ");
+      report.push(read.length || others.length
+        ? { page, kind: read.length ? "transactions" : "other lines", rows: read.length, note }
         : { page, kind: "unread", rows: 0, note: `${candidates.length} line(s) with a date and an amount, but no transaction was read from this page` });
     } else if (dated.length && texts.some((text) => amountsIn(text).some((value) => output.has(value)))) {
       report.push({ page, kind: "transactions", rows: dated.length, note: "dates and amounts printed on separate lines" });
