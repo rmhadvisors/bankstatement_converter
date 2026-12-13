@@ -39,6 +39,18 @@ function makeQueue(limit) {
     }
   };
 }
+// fetch, with the body handed over in small pieces: onSent() runs each time the connection has taken one, and after the last.
+function fetchInPieces(url, { body, onSent, ...init }) {
+  const bytes = Buffer.from(body);
+  async function* pieces() {
+    for (let start = 0; start < bytes.length; start += 65_536) {
+      yield bytes.subarray(start, start + 65_536);
+      onSent();
+    }
+  }
+  return fetch(url, { ...init, body: pieces(), duplex: "half" });
+}
+
 // Every Gemini request of every user and every converter goes through this one queue.
 const geminiSlot = makeQueue(() => Number(process.env.GEMINI_MAX_CONCURRENT) || 6);
 
@@ -150,11 +162,11 @@ const toParts = (content) =>
     block.type === "image" ? { inlineData: { mimeType: block.source.media_type, data: block.source.data } } : { text: block.text },
   );
 
-function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || DEFAULT_MODEL, fetchImpl = fetch } = {}) {
+function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || DEFAULT_MODEL, fetchImpl = fetchInPieces } = {}) {
   return {
     name: `gemini:${model}`,
     // signal: the caller's own deadline over all tries. Without it each try gets its own time, counted from when its
-    // turn in the queue starts; timeoutMs sets that time and makes a timeout count as a try (retries), else it is final.
+    // last piece of the upload was sent (an upload that stops moving for that long times out too); timeoutMs sets that time and makes a timeout count as a try (retries), else it is final.
     // responseSchema: another document type's Gemini schema (fuelRegister.js); default is the invoice one.
     // thinking: "low" etc. caps the model's reasoning (billed as output); dropped for good if the model rejects it.
     async complete({ system, messages, timeoutMs, retries = MAX_HTTP_RETRIES, signal, responseSchema = GEMINI_SCHEMA, thinking }) {
@@ -168,17 +180,22 @@ function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.e
       for (let attempt = 0; ; attempt++) {
         let response;
         let reply;
-        let limit = signal;
+        const clock = new AbortController();
+        const limit = signal ?? clock.signal;
         const { url, headers } = await endpoint(model, apiKey); // auth / config errors surface as themselves, not as "unreachable"
         try {
           await geminiSlot(async () => {
-            limit = signal ?? AbortSignal.timeout(timeoutMs ?? TIMEOUT_MS);
-            response = await fetchImpl(url, { method: "POST", headers, body: makeBody(), signal: limit });
-            reply = await response.json().catch(() => null);
-            limit.throwIfAborted(); // cut off in the middle of the answer
+            const timer = setTimeout(() => clock.abort(), timeoutMs ?? TIMEOUT_MS);
+            try {
+              response = await fetchImpl(url, { method: "POST", headers, body: makeBody(), signal: limit, onSent: () => timer.refresh() });
+              reply = await response.json().catch(() => null);
+              limit.throwIfAborted(); // cut off in the middle of the answer
+            } finally {
+              clearTimeout(timer);
+            }
           });
         } catch {
-          if (limit?.aborted && (signal || !timeoutMs || attempt >= retries)) throw timedOut();
+          if (limit.aborted && (signal || !timeoutMs || attempt >= retries)) throw timedOut();
           if (attempt < retries) continue;
           throw geminiError("INVOICE_LLM_UNREACHABLE", "Could not reach Gemini.");
         }
@@ -210,4 +227,4 @@ function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.e
   };
 }
 
-export { GEMINI_SCHEMA, geminiConfigured, makeQueue, vertexConfig, PRICES, estimateCostInr, geminiProvider, logUsage, toGeminiSchema, usageLine };
+export { GEMINI_SCHEMA, fetchInPieces, geminiConfigured, makeQueue, vertexConfig, PRICES, estimateCostInr, geminiProvider, logUsage, toGeminiSchema, usageLine };

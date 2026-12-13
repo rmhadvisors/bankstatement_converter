@@ -47,6 +47,7 @@ async function toJpeg(canvasApi, source, width, height, degrees = 0, longSide = 
   const quarter = degrees % 180 !== 0;
   const canvas = canvasApi.createCanvas(quarter ? h : w, quarter ? w : h);
   const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingQuality = "high"; // small print stays readable when a photo is scaled down
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.translate(canvas.width / 2, canvas.height / 2);
@@ -55,7 +56,7 @@ async function toJpeg(canvasApi, source, width, height, degrees = 0, longSide = 
   return { mediaType: "image/jpeg", data: await canvas.encode("jpeg", JPEG_QUALITY), width: canvas.width, height: canvas.height };
 }
 
-async function imageFileToJpeg(buffer, type, rotate) {
+async function imageFileToJpeg(buffer, type, rotate, longSide) {
   const canvasApi = await loadCanvas();
   if (type === "heic") {
     // libheif applies the HEIF rotation itself, so only the user's rotation is added.
@@ -63,17 +64,17 @@ async function imageFileToJpeg(buffer, type, rotate) {
     const { width, height, data } = await decode({ buffer });
     const raw = canvasApi.createCanvas(width, height);
     raw.getContext("2d").putImageData(new canvasApi.ImageData(data, width, height), 0, 0);
-    return toJpeg(canvasApi, raw, width, height, rotate);
+    return toJpeg(canvasApi, raw, width, height, rotate, longSide);
   }
   // loadImage already applies the JPEG's EXIF orientation (phone photos come out upright), so only
   // the review screen's rotate button adds rotation here.
   const image = await canvasApi.loadImage(buffer);
-  return toJpeg(canvasApi, image, image.width, image.height, rotate % 360);
+  return toJpeg(canvasApi, image, image.width, image.height, rotate % 360, longSide);
 }
 
 // maxPages: the upload limit. firstPagesOnly: a longer PDF gives its first maxPages pages (bank statements), not an error.
-// The returned array carries totalPages.
-async function renderPdfPages(buffer, rotate, longSide = MAX_LONG_SIDE, maxPages = MAX_PDF_PAGES, firstPagesOnly = false) {
+// only: draw just these page numbers, each still at its own place (n - 1) in the returned array. The array carries totalPages.
+async function renderPdfPages(buffer, rotate, longSide = MAX_LONG_SIDE, maxPages = MAX_PDF_PAGES, firstPagesOnly = false, only = null) {
   const canvasApi = await loadCanvas();
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const pdf = await pdfjs.getDocument({ data: new Uint8Array(buffer), verbosity: pdfjs.VerbosityLevel.ERRORS }).promise;
@@ -82,12 +83,13 @@ async function renderPdfPages(buffer, rotate, longSide = MAX_LONG_SIDE, maxPages
   }
   const pages = [];
   for (let n = 1; n <= Math.min(pdf.numPages, maxPages); n++) {
+    if (only && !only.includes(n)) continue;
     const page = await pdf.getPage(n);
     const base = page.getViewport({ scale: 1 });
     const viewport = page.getViewport({ scale: longSide / Math.max(base.width, base.height) });
     const canvas = canvasApi.createCanvas(Math.floor(viewport.width), Math.floor(viewport.height));
     await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-    pages.push(await toJpeg(canvasApi, canvas, canvas.width, canvas.height, rotate, longSide));
+    pages[n - 1] = await toJpeg(canvasApi, canvas, canvas.width, canvas.height, rotate, longSide);
   }
   return Object.assign(pages, { totalPages: pdf.numPages });
 }

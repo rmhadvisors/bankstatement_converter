@@ -60,6 +60,21 @@ test("a misread page is re-read once; the fixed page then reconciles", async () 
   assert.equal(statement.transactions[2].balance, 1200);
 });
 
+test("pages go out small; only the failing ones are sent again, at full size", async (t) => {
+  t.after(() => delete process.env.BANK_AI_IMAGE_PX);
+  const asked = [];
+  const sized = async (_file, _rotate, longSide, _max, only) => (asked.push([longSide, only]), render());
+  await readStatementWithAi(pdf("bob-502.pdf"), { provider: fakeProvider(saved("read-misread.json"), saved("read-ok.json")), render: sized });
+  process.env.BANK_AI_IMAGE_PX = "1200";
+  await readStatementWithAi(pdf("bob-502.pdf"), { provider: fakeProvider(saved("read-ok.json")), render: sized });
+  assert.deepEqual(asked, [[1600, undefined], [3000, [1, 2]], [1200, undefined]]);
+
+  const { renderPdfPages } = await import("../src/invoice/images.js");
+  const pages = await renderPdfPages(readFileSync(pdf("bob-502.pdf")), 0, 400, 60, true, [2]);
+  assert.deepEqual(Object.keys(pages), ["1", "totalPages"]); // page 2, at its own place
+  assert.equal(Math.max(pages[1].width, pages[1].height), 400);
+});
+
 test("still wrong after the one re-read: needs_review, numbers exactly as read, no third call", async () => {
   const provider = fakeProvider(saved("read-misread.json"), saved("read-misread.json"));
   const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider, render });
@@ -100,7 +115,7 @@ test("failing file whose AI read does not reconcile comes back needs_review, nev
 });
 
 test("a page the model skipped is re-read, not dropped", async () => {
-  const provider = fakeProvider(saved("read-page1-only.json"), saved("read-ok.json"));
+  const provider = fakeProvider(saved("read-page1-only.json"), JSON.stringify({ pages: JSON.parse(saved("read-ok.json")).pages.filter((page) => page.page === 2) }));
   const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider, render });
   assert.equal(provider.calls, 2);
   assert.equal(statement.transactions.length, 4);
@@ -205,6 +220,23 @@ const pagesProvider = (failing) => {
 };
 const renderPages = (count, totalPages = count) => async () => Object.assign(Array.from({ length: count }, () => ({ mediaType: "image/jpeg", data: Buffer.from("x") })), { totalPages });
 
+test("dates are read day first from what is printed; a date that does not exist stays empty", async () => {
+  const printed = ["11-02-2026", "5/2/26", "05 May 2025", "01-Apr-2025", "05 May 2025 06:03 PM", "2026-02-11", "13-13-2026", "31-02-2026", ""];
+  const provider = fakeProvider(...Array(2).fill(JSON.stringify({ pages: [{ page: 1, rows: printed.map((date) => ({ ...perPage(1), date, balance: null })) }] })));
+  const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider, render: renderPages(1) });
+  assert.deepEqual(statement.transactions.map((row) => row.date?.toISOString().slice(0, 10) ?? null), ["2026-02-11", "2026-02-05", "2025-05-05", "2025-04-01", "2025-05-05", "2026-02-11", null, null, null]);
+  assert.equal(provider.calls, 2); // a page with unreadable dates is sent again
+});
+
+test("a scan showing two printed pages loses no rows, whatever page numbers the model gives them", async () => {
+  for (const numbers of [[1, 2, 3, 4], [1, 1, 2, 2]]) {
+    const provider = fakeProvider(JSON.stringify({ openingBalance: 100, pages: numbers.map((page, index) => ({ page, rows: [perPage(index + 1)] })) }));
+    const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider, render });
+    assert.deepEqual(statement.transactions.map((row) => row.balance), [1, 2, 3, 4].map((n) => perPage(n).balance));
+    assert.equal(statement.review.status, "ok");
+  }
+});
+
 test("a Gemini call that fails costs only its own pages: OCR reads those, the rest is kept", async () => {
   let wanted;
   const fillUnread = async (pages) => ((wanted = pages), new Map(pages.map((page) => [page, [perPage(page)]])));
@@ -278,8 +310,37 @@ test("Gemini requests of all users share one limit; a timed-out try is repeated 
 
   let tries = 0;
   const hangsOnce = (_, { signal }) => ((tries += 1) === 1 ? new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))) : Promise.resolve(answer()));
-  const keepAlive = setInterval(() => {}, 50); // AbortSignal.timeout alone does not keep the process running
-  t.after(() => clearInterval(keepAlive));
   await geminiProvider({ apiKey: "k", fetchImpl: hangsOnce }).complete({ ...ask, timeoutMs: 20, retries: 1 });
   assert.equal(tries, 2);
+});
+test("the Gemini time limit starts after the upload; an upload that stands still times out", async (t) => {
+  const { createServer } = await import("node:http");
+  const { fetchInPieces, geminiProvider } = await import("../src/invoice/gemini.js");
+  const vertex = process.env.GOOGLE_GENAI_USE_VERTEXAI;
+  delete process.env.GOOGLE_GENAI_USE_VERTEXAI;
+  let received;
+  const server = createServer((request, response) => {
+    received = "";
+    request.on("data", (piece) => {
+      received += piece;
+      request.pause();
+      setTimeout(() => request.resume(), 20); // a slow line
+    });
+    request.on("end", () => response.end(JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "{}" }] } }] })));
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    if (vertex !== undefined) process.env.GOOGLE_GENAI_USE_VERTEXAI = vertex;
+  });
+  const content = "x".repeat(8_000_000);
+  const started = Date.now();
+  const fetchImpl = (_url, init) => fetchInPieces(`http://127.0.0.1:${server.address().port}`, init);
+  await geminiProvider({ apiKey: "k", fetchImpl }).complete({ system: "s", messages: [{ role: "user", content }], timeoutMs: 1500, retries: 0 });
+  assert.ok(Date.now() - started > 1500, "the upload was meant to take longer than the time limit");
+  assert.equal(JSON.parse(received).contents[0].parts[0].text.length, content.length);
+
+  const stuck = (_url, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  await assert.rejects(geminiProvider({ apiKey: "k", fetchImpl: stuck }).complete({ system: "s", messages: [{ role: "user", content: "x" }], timeoutMs: 20, retries: 0 }), { code: "INVOICE_LLM_TIMEOUT" });
 });

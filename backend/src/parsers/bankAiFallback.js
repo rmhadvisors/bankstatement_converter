@@ -8,12 +8,13 @@ import { claudeProvider } from "../invoice/extract.js";
 import { estimateCostInr, geminiConfigured, geminiProvider, usageLine, vertexConfig } from "../invoice/gemini.js";
 import { imageFileToJpeg, renderPdfPages, sniffType } from "../invoice/images.js";
 import { mapWithConcurrency } from "./ocrExtractor.js";
-import { roundMoney } from "./parsers/common.js";
+import { parseDate, roundMoney } from "./parsers/common.js";
 import { buildValidationReport, reviewStatus } from "./validation.js";
 
 const PAGES_PER_CALL = 3;
-const PAGE_LONG_SIDE = 3000;
-const AI_TIMEOUT_MS = 120_000; // one call; a call that times out is tried once more
+const pagePx = () => Number(process.env.BANK_AI_IMAGE_PX) || 1600; // long side: small pages upload fast
+const FULL_PAGE_PX = 3000; // a page that fails the checks is sent once more at this size
+const AI_TIMEOUT_MS = 120_000; // one call, counted from the end of its upload; a call that times out is tried once more
 const aiConcurrency = () => Number(process.env.BANK_AI_CONCURRENCY) || 4; // per call: .env loads after the imports
 const TOLERANCE = 0.05;
 
@@ -62,9 +63,10 @@ const READ_SCHEMA = {
 };
 
 const SYSTEM = `You transcribe bank statement page images into JSON. Copy every number exactly as printed; never calculate, round, infer or correct a number. Use null for anything not printed.
-- One entry per page, with that page's transaction rows in printed order. Skip headers, footers, page notes and legends; skip the opening-balance line (B/F, brought forward) but report it as openingBalance (on the first page only). Skip every "Brought Forward", "Carried Forward", "Carried Over" and "Balance C/F" line on later pages: they repeat the running balance and are not transactions.
-- Photos of passbooks may be tilted, rotated, shadowed or show two half-pages: read the rows in printed order, one entry per printed page, and ignore anything outside the table.
-- date: YYYY-MM-DD. description: the full narration, including wrapped lines. chequeNo: the cheque/reference number column if there is one.
+- One entry per image. page: the number written before the image ("Page N:"), never the page number printed on the paper. An image showing two printed pages is still one entry: all rows of the left (or upper) page, then those of the other.
+- List the transaction rows in printed order. Skip headers, footers, page notes and legends; skip the opening-balance line (B/F, brought forward) but report it as openingBalance (on the first page only). Skip every "Brought Forward", "Carried Forward", "Carried Over" and "Balance C/F" line on later pages: they repeat the running balance and are not transactions.
+- Photos of passbooks may be tilted, rotated, shadowed or show two half-pages: read the rows in printed order and ignore anything outside the table. On a tilted photo a row's amount and balance can sit a little higher or lower than its date: the first row has the first balance, the second row the second, and so on. Only a line labelled as opening balance or B/F is one; a first balance without such a label belongs to the first row. Where one printing lies over another, report every row of both, in date order.
+- date: copied as printed, day first, with its year (11-02-2026, 05 May 2025); never reorder day and month. description: the full narration, including wrapped lines. chequeNo: the cheque/reference number column if there is one.
 - withdrawal and deposit: decide by the column the amount is printed in (or the Dr/Cr marker), never by how the balance moved. Plain positive numbers.
 - balance: the running balance after the row. A balance printed Dr (overdrawn) is negative; Cr or unmarked is positive.
 - pageTotals: the totals printed at the end of a page ("Page Total"), else null. printed: the statement's own opening balance, closing balance and grand total of withdrawals and deposits, only where printed, else null.
@@ -72,9 +74,9 @@ const SYSTEM = `You transcribe bank statement page images into JSON. Copy every 
 - Report every row on every page; never merge or skip rows.`;
 
 // A phone photo uploaded as JPG/PNG/WEBP/HEIC is one page; only a PDF is rendered page by page.
-async function renderStatementPages(buffer, rotate, longSide, maxPages) {
+async function renderStatementPages(buffer, rotate, longSide, maxPages, only) {
   const type = sniffType(buffer);
-  return type && type !== "pdf" ? [await imageFileToJpeg(buffer, type, rotate)] : renderPdfPages(buffer, rotate, longSide, maxPages, true);
+  return type && type !== "pdf" ? [await imageFileToJpeg(buffer, type, rotate, longSide)] : renderPdfPages(buffer, rotate, longSide, maxPages, true, only);
 }
 
 function aiError(code, message) {
@@ -96,17 +98,33 @@ async function readPages(provider, images, pageNumbers, usages) {
   } catch {
     throw aiError("BANK_AI_BAD_JSON", "The AI reader returned an unreadable answer.");
   }
-  // Trust the page number only when it is one we sent; otherwise take the model's pages in order.
-  const pages = (reply.pages || []).map((page, index) => ({ ...page, page: pageNumbers.includes(page.page) ? page.page : pageNumbers[index] }));
-  return { reply, pages };
+  // Trust the page numbers only when all are ones we sent (the model may give the printed ones); otherwise take its pages in order.
+  const answered = reply.pages || [];
+  const trusted = answered.every((page) => pageNumbers.includes(page.page));
+  const pages = new Map();
+  answered.forEach((entry, index) => {
+    const page = trusted ? entry.page : pageNumbers[Math.min(index, pageNumbers.length - 1)];
+    const first = pages.get(page);
+    // Two entries for one page (a scan of two printed pages): the rows of both; neither's printed total covers them all.
+    pages.set(page, first ? { page, rows: [...first.rows, ...(entry.rows || [])], pageTotals: null } : { page, rows: entry.rows || [], pageTotals: entry.pageTotals || null });
+  });
+  return { reply, pages: [...pages.values()] };
 }
 
 const money = (value) => (value === null || value === undefined || !Number.isFinite(Number(value)) ? null : roundMoney(Number(value)));
 
+// The model copies the date and this reads it: asked for YYYY-MM-DD, it swapped day and month (11-02-2026 -> 2026-11-02).
+function readDate(text) {
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(text || "") ? new Date(`${text}T00:00:00.000Z`) : null;
+  if (iso) return Number.isNaN(iso.getTime()) ? null : iso;
+  const [, day, month, year] = String(text || "").trim().match(/^(\d{1,2})[\s/.-]*(\d{1,2}|[A-Za-z]{3})[a-z]*[\s/.,'-]*(\d{4}|\d{2})(?!\d)/) || [];
+  const date = day ? parseDate(`${day.padStart(2, "0")}-${month.padStart(2, "0")}-${year}`) : null;
+  return date?.getUTCDate() === Number(day) && !(Number(month) > 12) ? date : null; // 31-02 or month 13 is a misread
+}
+
 function toRow(row, page) {
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(row.date || "") ? new Date(`${row.date}T00:00:00.000Z`) : null;
   return {
-    date: date && !Number.isNaN(date.getTime()) ? date : null,
+    date: readDate(row.date),
     particulars: String(row.description || "").replace(/\s+/g, " ").trim() || "",
     chequeNo: row.chequeNo || null,
     withdrawal: money(row.withdrawal),
@@ -121,6 +139,7 @@ function toRow(row, page) {
 // balance does not follow from the previous row's (the previous row's page too when the break is at a page start).
 function failingPages(rows, pageTotals, unread) {
   const failed = new Set();
+  let breaks = 0;
   const sums = new Map();
   for (const row of rows) {
     const sum = sums.get(row.aiPage) || { withdrawal: 0, deposit: 0 };
@@ -143,16 +162,17 @@ function failingPages(rows, pageTotals, unread) {
     if (unread.some((page) => page > Math.min(older.aiPage, row.aiPage) && page < Math.max(older.aiPage, row.aiPage))) return;
     const expected = roundMoney(older.balance - (row.withdrawal || 0) + (row.deposit || 0));
     if (Math.abs(expected - row.balance) > TOLERANCE) {
+      breaks += 1;
       failed.add(row.aiPage);
       if (older.aiPage !== row.aiPage) failed.add(older.aiPage);
     }
   });
-  return failed;
+  return { failed, breaks };
 }
 
 function buildStatement(pageResults, meta, usages, model, unread = []) {
   // Pages in date order when every page has dated rows (a passbook photographed out of order still chains).
-  const dateOf = (page) => { const days = pageResults.get(page).rows.map((row) => Date.parse(row.date)).filter(Number.isFinite).sort((a, b) => a - b); return days[Math.floor(days.length / 2)]; };
+  const dateOf = (page) => { const days = pageResults.get(page).rows.map((row) => readDate(row.date)?.getTime()).filter(Number.isFinite).sort((a, b) => a - b); return days[Math.floor(days.length / 2)]; };
   const ordered = [...pageResults.keys()].sort((a, b) => a - b);
   // Pages with no dated rows (a cover page) do not block the date order; they keep their place at the front.
   if (ordered.filter((page) => dateOf(page) !== undefined).length > 1) ordered.sort((a, b) => (dateOf(a) ?? -Infinity) - (dateOf(b) ?? -Infinity) || a - b);
@@ -160,7 +180,7 @@ function buildStatement(pageResults, meta, usages, model, unread = []) {
   const pageTotals = new Map(
     ordered.filter((page) => pageResults.get(page).pageTotals).map((page) => [page, { withdrawal: money(pageResults.get(page).pageTotals.withdrawal), deposit: money(pageResults.get(page).pageTotals.deposit) }]),
   );
-  const failed = failingPages(transactions, pageTotals, unread);
+  const { failed, breaks } = failingPages(transactions, pageTotals, unread);
   for (const page of ordered) if (pageResults.get(page).missing) failed.add(page);
   const printed = meta.printed || {};
   const printedTotals = {
@@ -206,7 +226,7 @@ function buildStatement(pageResults, meta, usages, model, unread = []) {
   if (undated) reasons.push(`${undated} row(s) have no readable date.`);
   statement.review.status = reasons.length ? "needs_review" : "ok";
   statement.review.aiAssisted = true;
-  return { statement, failed };
+  return { statement, failed, breaks };
 }
 
 const unreadReason = (pages) => `Page(s) ${pages.join(", ")} could not be read and are missing from the Excel; add them from the PDF.`;
@@ -224,12 +244,14 @@ function chunk(list, size) {
 // either is named in the review reasons. Throws only when not one page could be read.
 async function readStatementWithAi(filePath, { fillUnread, provider = bankReaders().provider, escalate = bankReaders().escalate, render = renderStatementPages, maxPages = aiMaxPages(), logs = [], onProgress } = {}) {
   onProgress?.({ stage: "ai" }); // the pages are being drawn: no count yet
-  const images = await render(await readFile(filePath), 0, PAGE_LONG_SIDE, maxPages);
+  const file = await readFile(filePath);
+  let images = await render(file, 0, pagePx(), maxPages);
+  const pageCount = images.length;
   const usages = [];
   const pageResults = new Map();
   const meta = {};
   let escalated = [];
-  const unread = new Set(Array.from({ length: (images.totalPages ?? images.length) - images.length }, (_, index) => images.length + index + 1));
+  const unread = new Set(Array.from({ length: (images.totalPages ?? pageCount) - pageCount }, (_, index) => pageCount + index + 1));
   const unreadList = () => [...unread].sort((a, b) => a - b);
   let lastError = null;
 
@@ -256,7 +278,7 @@ async function readStatementWithAi(filePath, { fillUnread, provider = bankReader
       if (reply.creditCardStatement) throw aiError("CREDIT_CARD_STATEMENT", "This looks like a credit card statement. Use the Credit Card converter instead.");
       for (const key of ["bank", "accountName", "accountNumber", "ifsc", "period", "openingBalance"]) if (meta[key] == null && reply[key] != null) meta[key] = reply[key];
       meta.printed = { ...meta.printed, ...Object.fromEntries(Object.entries(reply.printed || {}).filter(([, value]) => value !== null && value !== undefined)) };
-      for (const page of pages) pageResults.set(page.page, { rows: page.rows || [], pageTotals: page.pageTotals || null });
+      for (const page of pages) pageResults.set(page.page, page);
       // A page the model skipped is a failing page (re-read once), never silently dropped.
       for (const page of group) if (!pages.some((p) => p.page === page)) pageResults.set(page, { rows: [], pageTotals: null, missing: true });
       finished += group.length;
@@ -266,20 +288,22 @@ async function readStatementWithAi(filePath, { fillUnread, provider = bankReader
 
   let outcome;
   try {
-    await read(images.map((_, index) => index + 1));
+    await read(Array.from({ length: pageCount }, (_, index) => index + 1));
     if (!pageResults.size) throw lastError;
     outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
-    // A re-read only helps a few misread pages; when most pages fail the photo itself is the problem and a second call just doubles the bill.
-    const rereadable = [...outcome.failed];
-    if (rereadable.length && !lastError && (escalate || images.length <= 8 || outcome.failed.size <= Math.max(2, images.length / 2))) {
-      // One re-read of just the failing pages; kept only if it leaves no more failing pages than before.
-      // Rows are replaced wholesale, never edited.
+    const undated = (page) => pageResults.get(page).rows.filter((row) => !readDate(row.date)).length;
+    const undatedRows = () => [...pageResults.keys()].reduce((sum, page) => sum + undated(page), 0);
+    const undatedBefore = undatedRows();
+    if (outcome.failed.size || undatedBefore) {
+      // One re-read of just the failing pages, at full size; kept only if it leaves no more failing pages, broken balances or rows without a date than before.
+      // Rows are replaced wholesale, never edited. A page with no rows may be the one that breaks its neighbours' balance.
       const before = new Map(pageResults);
-      const failedBefore = outcome.failed.size;
-      escalated = rereadable;
-      await read(rereadable, escalate ?? provider);
+      const first = outcome;
+      escalated = [...pageResults.keys()].filter((page) => outcome.failed.has(page) || undated(page) || !pageResults.get(page).rows.length).sort((a, b) => a - b);
+      images = await render(file, 0, FULL_PAGE_PX, maxPages, escalated);
+      await read(escalated, escalate ?? provider);
       outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
-      if (outcome.failed.size > failedBefore) {
+      if ((outcome.failed.size - first.failed.size || outcome.breaks - first.breaks || undatedRows() - undatedBefore) > 0) {
         pageResults.clear();
         for (const [page, value] of before) pageResults.set(page, value);
         outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
@@ -304,7 +328,7 @@ async function readStatementWithAi(filePath, { fillUnread, provider = bankReader
     // Counts and money only, never statement contents.
     if (usages.length) {
       const check = outcome ? (outcome.failed.size ? `failing page(s) ${[...outcome.failed].join(",")}` : outcome.statement.review.status) : "not checked";
-      const line = usageLine(`AI-assisted bank statement read (${images.length} page(s)), reader ${provider.name}, escalated to ${escalate ? escalate.name : "none"}: ${escalated.length} page(s), validator: ${check}`, usages);
+      const line = usageLine(`AI-assisted bank statement read (${pageCount} page(s)), reader ${provider.name}, sent again at full size${escalate ? ` to ${escalate.name}` : ""}: ${escalated.length ? `page(s) ${escalated.join(",")}` : "none"}, validator: ${check}`, usages);
       console.log(`[bank-ai-fallback] ${line}`);
       logs.push({ level: "info", stage: "ai", message: line });
     }
