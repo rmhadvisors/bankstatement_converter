@@ -80,7 +80,8 @@ const CONVERSION_ERROR_STATUS = {
   UNSUPPORTED_LAYOUT: 422,
   OCR_KEY_MISSING: 400,
   OCR_FAILED: 400,
-  OCR_SERVICE_FAILED: 400,
+  OCR_SERVICE_FAILED: 503,
+  READERS_UNAVAILABLE: 503,
   OCR_NO_RESULTS: 400,
   PDF_NO_READABLE_CONTENT: 422,
   PDF_PREFLIGHT_OPEN_TOO_SLOW: 422,
@@ -163,12 +164,16 @@ const MIME_TYPES = {
   ".woff2": "font/woff2",
 };
 
+const SERVICE_ERRORS = new Set(["OCR_KEY_MISSING", "OCR_FAILED", "OCR_HTTP_FAILED", "OCR_NO_RESULTS", "OCR_SERVICE_FAILED", "OCR_PAGE_LIMIT", "OCR_PAGE_TIMEOUT"]);
+
+// Only messages written for the user are shown. Anything else (a crash, a service's own error text) is logged and replaced.
 function getConversionErrorPayload(error) {
   const code = error?.code || "CONVERSION_FAILED";
-  const message =
-    typeof error?.message === "string" && error.message.trim()
-      ? error.message
-      : "Could not convert this statement.";
+  let message = "This statement could not be converted. Please try again; if it fails again, send us the PDF.";
+  if (SERVICE_ERRORS.has(code)) {
+    console.error(`reading service error: ${code}: ${error?.message}`);
+    message = "This statement could not be read just now because the reading service did not answer. Please try again in a few minutes.";
+  } else if (code in CONVERSION_ERROR_STATUS && error?.message) message = error.message;
 
   const details =
     code === "PDF_NO_READABLE_CONTENT"
@@ -566,7 +571,7 @@ const server = createServer(async (req, res) => {
   } catch (error) {
     console.error(`${req.method} ${req.url} failed:`, error);
     if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
-    res.end(JSON.stringify({ code: "SERVER_ERROR", message: `Server error: ${error?.message || "unknown error"}` }));
+    res.end(JSON.stringify({ code: "SERVER_ERROR", message: "Something went wrong on the server. Please try again." }));
   }
 });
 

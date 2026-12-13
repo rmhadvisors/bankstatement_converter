@@ -88,6 +88,9 @@ const POLL_INTERVAL_MS = 3000;
 // A long OCR job is polled for as long as it runs; only this many consecutive failed polls
 // (network blip, backend restart) give up.
 const MAX_POLL_FAILURES = 10;
+// fetch() itself failed: the browser's own text ("Failed to fetch") says nothing to the user.
+const unreachable = () =>
+  new Error("The server could not be reached. Check your connection and try again.");
 
 // stage "ai": Gemini is reading the pages; otherwise the normal read / OCR.
 export type ConversionProgress = { status: string; stage?: "ai"; page?: number; totalPages?: number };
@@ -104,6 +107,8 @@ async function submitAndPoll(
   const submitResponse = await fetch(`${API_BASE_URL}${route}`, {
     method: "POST",
     body: form,
+  }).catch(() => {
+    throw unreachable();
   });
 
   if (!submitResponse.ok) {
@@ -118,8 +123,8 @@ async function submitAndPoll(
     try {
       response = await fetch(`${API_BASE_URL}${route}/${jobId}`);
       failures = 0;
-    } catch (error) {
-      if ((failures += 1) >= MAX_POLL_FAILURES) throw error;
+    } catch {
+      if ((failures += 1) >= MAX_POLL_FAILURES) throw unreachable();
       await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
       continue;
     }

@@ -16,6 +16,32 @@ const retryDelayMs = (reply) => (parseFloat(reply?.error?.details?.find((d) => d
 
 const geminiError = (code, message) => Object.assign(new Error(message), { code });
 
+// Runs at most `limit` tasks at once (a number, or a function read each time); the rest wait, first come first served.
+function makeQueue(limit) {
+  let active = 0;
+  const waiting = [];
+  const next = () => {
+    while (waiting.length && active < (typeof limit === "function" ? limit() : limit)) {
+      active++;
+      waiting.shift()();
+    }
+  };
+  return async (task) => {
+    await new Promise((start) => {
+      waiting.push(start);
+      next();
+    });
+    try {
+      return await task();
+    } finally {
+      active--;
+      next();
+    }
+  };
+}
+// Every Gemini request of every user and every converter goes through this one queue.
+const geminiSlot = makeQueue(() => Number(process.env.GEMINI_MAX_CONCURRENT) || 6);
+
 // ---- Vertex AI (Google login, no API key) ----
 // GOOGLE_GENAI_USE_VERTEXAI=True + GOOGLE_CLOUD_PROJECT + GOOGLE_CLOUD_LOCATION. The token comes from the Cloud Run
 // metadata server on the live server, or from `gcloud auth application-default login` on a laptop (refreshed here with
@@ -127,11 +153,12 @@ const toParts = (content) =>
 function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.env.GEMINI_MODEL || DEFAULT_MODEL, fetchImpl = fetch } = {}) {
   return {
     name: `gemini:${model}`,
-    // signal: the per-file deadline from extract.js (covers retries); else one call's timeout.
+    // signal: the caller's own deadline over all tries. Without it each try gets its own time, counted from when its
+    // turn in the queue starts; timeoutMs sets that time and makes a timeout count as a try (retries), else it is final.
     // responseSchema: another document type's Gemini schema (fuelRegister.js); default is the invoice one.
     // thinking: "low" etc. caps the model's reasoning (billed as output); dropped for good if the model rejects it.
-    async complete({ system, messages, timeoutMs = TIMEOUT_MS, retries = MAX_HTTP_RETRIES, signal = AbortSignal.timeout(timeoutMs), responseSchema = GEMINI_SCHEMA, thinking }) {
-      const timedOut = () => geminiError("INVOICE_LLM_TIMEOUT", `Gemini did not finish within ${Math.round(timeoutMs / 1000)} s.`);
+    async complete({ system, messages, timeoutMs, retries = MAX_HTTP_RETRIES, signal, responseSchema = GEMINI_SCHEMA, thinking }) {
+      const timedOut = () => geminiError("INVOICE_LLM_TIMEOUT", `Gemini did not finish within ${Math.round((timeoutMs ?? TIMEOUT_MS) / 1000)} s.`);
       let thinkingLevel = thinking;
       const makeBody = () => JSON.stringify({
         systemInstruction: { parts: [{ text: responseSchema === GEMINI_SCHEMA ? system + CONFIDENCE_NOTE : system }] },
@@ -140,25 +167,26 @@ function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.e
       });
       for (let attempt = 0; ; attempt++) {
         let response;
+        let reply;
+        let limit = signal;
         const { url, headers } = await endpoint(model, apiKey); // auth / config errors surface as themselves, not as "unreachable"
         try {
-          response = await fetchImpl(url, {
-            method: "POST",
-            headers,
-            body: makeBody(),
-            signal,
+          await geminiSlot(async () => {
+            limit = signal ?? AbortSignal.timeout(timeoutMs ?? TIMEOUT_MS);
+            response = await fetchImpl(url, { method: "POST", headers, body: makeBody(), signal: limit });
+            reply = await response.json().catch(() => null);
+            limit.throwIfAborted(); // cut off in the middle of the answer
           });
-        } catch (error) {
-          if (signal.aborted) throw timedOut();
+        } catch {
+          if (limit?.aborted && (signal || !timeoutMs || attempt >= retries)) throw timedOut();
           if (attempt < retries) continue;
           throw geminiError("INVOICE_LLM_UNREACHABLE", "Could not reach Gemini.");
         }
-        const reply = await response.json().catch(() => null);
         // Rate limit / overload: wait as told (or back off) and retry, within the file's deadline.
         if ((response.status === 429 || response.status >= 500) && attempt < retries) {
           const wait = Math.min(retryDelayMs(reply) || Number(response.headers.get("retry-after")) * 1000 || 2000 * 2 ** attempt, 60_000);
           await new Promise((resolve) => setTimeout(resolve, wait));
-          if (signal.aborted) throw timedOut();
+          if (signal?.aborted) throw timedOut();
           continue;
         }
         if (response.status === 400 && thinkingLevel && /thinking/i.test(reply?.error?.message ?? "")) {
@@ -182,4 +210,4 @@ function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.e
   };
 }
 
-export { GEMINI_SCHEMA, geminiConfigured, vertexConfig, PRICES, estimateCostInr, geminiProvider, logUsage, toGeminiSchema, usageLine };
+export { GEMINI_SCHEMA, geminiConfigured, makeQueue, vertexConfig, PRICES, estimateCostInr, geminiProvider, logUsage, toGeminiSchema, usageLine };

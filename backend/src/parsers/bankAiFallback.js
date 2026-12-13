@@ -11,9 +11,7 @@ import { mapWithConcurrency } from "./ocrExtractor.js";
 import { roundMoney } from "./parsers/common.js";
 import { buildValidationReport, reviewStatus } from "./validation.js";
 
-// A partial read (the code gave up on some pages) goes one page per call: with several hard photos at once the model sometimes returned only the first row.
 const PAGES_PER_CALL = 3;
-const PARTIAL_PAGES_PER_CALL = 1;
 const PAGE_LONG_SIDE = 3000;
 const AI_TIMEOUT_MS = 120_000; // one call; a call that times out is tried once more
 const aiConcurrency = () => Number(process.env.BANK_AI_CONCURRENCY) || 4; // per call: .env loads after the imports
@@ -76,7 +74,7 @@ const SYSTEM = `You transcribe bank statement page images into JSON. Copy every 
 // A phone photo uploaded as JPG/PNG/WEBP/HEIC is one page; only a PDF is rendered page by page.
 async function renderStatementPages(buffer, rotate, longSide, maxPages) {
   const type = sniffType(buffer);
-  return type && type !== "pdf" ? [await imageFileToJpeg(buffer, type, rotate)] : renderPdfPages(buffer, rotate, longSide, maxPages);
+  return type && type !== "pdf" ? [await imageFileToJpeg(buffer, type, rotate)] : renderPdfPages(buffer, rotate, longSide, maxPages, true);
 }
 
 function aiError(code, message) {
@@ -90,11 +88,7 @@ async function readPages(provider, images, pageNumbers, usages) {
     content.push({ type: "text", text: `Page ${pageNumbers[index]}:` });
     content.push({ type: "image", source: { type: "base64", media_type: image.mediaType, data: Buffer.from(image.data).toString("base64") } });
   });
-  const ask = () => provider.complete({ system: provider.name.startsWith("claude") ? `${SYSTEM} Return ONLY one JSON object with this JSON schema, no prose, no code fences: ${JSON.stringify(READ_SCHEMA)}` : SYSTEM, messages: [{ role: "user", content }], responseSchema: READ_SCHEMA, timeoutMs: AI_TIMEOUT_MS, retries: 1, thinking: process.env.BANK_AI_THINKING === "off" ? undefined : process.env.BANK_AI_THINKING || "low" }); // transcription needs no deep reasoning, and thinking tokens are the bulk of the bill
-  const { text, usage } = await ask().catch((error) => {
-    if (error?.code !== "INVOICE_LLM_TIMEOUT") throw error;
-    return ask();
-  });
+  const { text, usage } = await provider.complete({ system: provider.name.startsWith("claude") ? `${SYSTEM} Return ONLY one JSON object with this JSON schema, no prose, no code fences: ${JSON.stringify(READ_SCHEMA)}` : SYSTEM, messages: [{ role: "user", content }], responseSchema: READ_SCHEMA, timeoutMs: AI_TIMEOUT_MS, retries: 1, thinking: process.env.BANK_AI_THINKING === "off" ? undefined : process.env.BANK_AI_THINKING || "low" }); // transcription needs no deep reasoning, and thinking tokens are the bulk of the bill
   usages.push(usage);
   let reply;
   try {
@@ -119,12 +113,13 @@ function toRow(row, page) {
     deposit: money(row.deposit),
     balance: money(row.balance),
     aiPage: page,
+    ...(row.balanceCorrection ? { balanceCorrection: row.balanceCorrection } : {}), // a page read by OCR: the change must stay visible
   };
 }
 
 // Pages that fail their own check: a printed page total that the page's rows do not add up to, or a row whose
 // balance does not follow from the previous row's (the previous row's page too when the break is at a page start).
-function failingPages(rows, pageTotals) {
+function failingPages(rows, pageTotals, unread) {
   const failed = new Set();
   const sums = new Map();
   for (const row of rows) {
@@ -144,6 +139,8 @@ function failingPages(rows, pageTotals) {
   rows.forEach((row, index) => {
     const older = rows[newestFirst ? index + 1 : index - 1];
     if (!older || older.balance === null || row.balance === null) return;
+    // An unread page lies between the two rows: the balance cannot follow, and neither page is to blame.
+    if (unread.some((page) => page > Math.min(older.aiPage, row.aiPage) && page < Math.max(older.aiPage, row.aiPage))) return;
     const expected = roundMoney(older.balance - (row.withdrawal || 0) + (row.deposit || 0));
     if (Math.abs(expected - row.balance) > TOLERANCE) {
       failed.add(row.aiPage);
@@ -153,7 +150,7 @@ function failingPages(rows, pageTotals) {
   return failed;
 }
 
-function buildStatement(pageResults, meta, usages, model) {
+function buildStatement(pageResults, meta, usages, model, unread = []) {
   // Pages in date order when every page has dated rows (a passbook photographed out of order still chains).
   const dateOf = (page) => { const days = pageResults.get(page).rows.map((row) => Date.parse(row.date)).filter(Number.isFinite).sort((a, b) => a - b); return days[Math.floor(days.length / 2)]; };
   const ordered = [...pageResults.keys()].sort((a, b) => a - b);
@@ -163,7 +160,7 @@ function buildStatement(pageResults, meta, usages, model) {
   const pageTotals = new Map(
     ordered.filter((page) => pageResults.get(page).pageTotals).map((page) => [page, { withdrawal: money(pageResults.get(page).pageTotals.withdrawal), deposit: money(pageResults.get(page).pageTotals.deposit) }]),
   );
-  const failed = failingPages(transactions, pageTotals);
+  const failed = failingPages(transactions, pageTotals, unread);
   for (const page of ordered) if (pageResults.get(page).missing) failed.add(page);
   const printed = meta.printed || {};
   const printedTotals = {
@@ -186,7 +183,7 @@ function buildStatement(pageResults, meta, usages, model) {
       deposit: roundMoney(transactions.reduce((sum, row) => sum + (row.deposit || 0), 0)),
       closingBalance: transactions.findLast((row) => row.balance !== null)?.balance ?? null,
     },
-    pageCount: ordered.length,
+    pageCount: ordered.length + unread.length,
     detectedFormat: "ai-gemini",
     ocrSourced: false,
     parsingErrors: [],
@@ -201,6 +198,7 @@ function buildStatement(pageResults, meta, usages, model) {
   const reasons = statement.review.reasons;
   const chainRows = transactions.filter((row) => row.balance !== null).length;
   if (statement.reconciliation.closingDifference === null && chainRows < 2) reasons.push("Nothing in the statement could verify the AI-read rows (no balances or printed totals).");
+  if (unread.length) reasons.push(unreadReason(unread));
   if (failed.size) reasons.push(`Page total or running balance does not match on page(s) ${[...failed].sort((a, b) => a - b).join(", ")}.`);
   const empty = ordered.filter((page) => !pageResults.get(page).rows.length && !pageResults.get(page).missing);
   if (empty.length) reasons.push(`No transactions were read on page(s) ${empty.join(", ")} (a cover page, or too unclear).`);
@@ -211,6 +209,8 @@ function buildStatement(pageResults, meta, usages, model) {
   return { statement, failed };
 }
 
+const unreadReason = (pages) => `Page(s) ${pages.join(", ")} could not be read and are missing from the Excel; add them from the PDF.`;
+
 function chunk(list, size) {
   const out = [];
   for (let index = 0; index < list.length; index += size) out.push(list.slice(index, index + size));
@@ -219,22 +219,40 @@ function chunk(list, size) {
 
 // -> an Excel-ready statement ({ ..., aiAssisted, review }) or null when the AI read nothing usable.
 // provider / render are injectable so tests run on saved answers with no network.
-// pages: read only these page numbers; known: Map(page -> rows already read by code, in this module's row format).
-async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map(), provider = bankReaders().provider, escalate = bankReaders().escalate, render = renderStatementPages, maxPages = aiMaxPages(), logs = [], onProgress } = {}) {
+// A call that fails (after its retry) costs only its own pages, never the ones already read. Those pages, the ones past
+// maxPages and the ones the model skipped twice go to fillUnread(pages) -> Map(page -> rows) (OCR); what it cannot read
+// either is named in the review reasons. Throws only when not one page could be read.
+async function readStatementWithAi(filePath, { fillUnread, provider = bankReaders().provider, escalate = bankReaders().escalate, render = renderStatementPages, maxPages = aiMaxPages(), logs = [], onProgress } = {}) {
   onProgress?.({ stage: "ai" }); // the pages are being drawn: no count yet
   const images = await render(await readFile(filePath), 0, PAGE_LONG_SIDE, maxPages);
   const usages = [];
   const pageResults = new Map();
   const meta = {};
   let escalated = [];
-  for (const [page, rows] of known) pageResults.set(page, { rows, pageTotals: null });
+  const unread = new Set(Array.from({ length: (images.totalPages ?? images.length) - images.length }, (_, index) => images.length + index + 1));
+  const unreadList = () => [...unread].sort((a, b) => a - b);
+  let lastError = null;
 
   const read = async (pageNumbers, reader = provider) => {
     let finished = 0;
+    let failuresInARow = 0;
     const report = () => onProgress?.({ stage: "ai", page: finished, totalPages: pageNumbers.length });
     report();
-    await mapWithConcurrency(chunk(pageNumbers, onlyPages ? PARTIAL_PAGES_PER_CALL : PAGES_PER_CALL), aiConcurrency(), async (group) => {
-      const { reply, pages } = await readPages(reader, group.map((page) => images[page - 1]), group, usages);
+    await mapWithConcurrency(chunk(pageNumbers, PAGES_PER_CALL), aiConcurrency(), async (group) => {
+      let answer;
+      try {
+        // Gemini is down, not just slow once: do not make every remaining group wait for it.
+        if (failuresInARow >= aiConcurrency()) throw lastError;
+        answer = await readPages(reader, group.map((page) => images[page - 1]), group, usages);
+        failuresInARow = 0;
+      } catch (error) {
+        if (error !== lastError) console.warn(`[bank-ai-fallback] page(s) ${group.join(", ")} not read: ${error?.code || error?.message}`);
+        lastError = error;
+        failuresInARow += 1;
+        for (const page of group) if (!pageResults.has(page)) unread.add(page);
+        return;
+      }
+      const { reply, pages } = answer;
       if (reply.creditCardStatement) throw aiError("CREDIT_CARD_STATEMENT", "This looks like a credit card statement. Use the Credit Card converter instead.");
       for (const key of ["bank", "accountName", "accountNumber", "ifsc", "period", "openingBalance"]) if (meta[key] == null && reply[key] != null) meta[key] = reply[key];
       meta.printed = { ...meta.printed, ...Object.fromEntries(Object.entries(reply.printed || {}).filter(([, value]) => value !== null && value !== undefined)) };
@@ -248,23 +266,39 @@ async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map
 
   let outcome;
   try {
-    await read(onlyPages ?? images.map((_, index) => index + 1));
-    outcome = buildStatement(pageResults, meta, usages, provider.name);
+    await read(images.map((_, index) => index + 1));
+    if (!pageResults.size) throw lastError;
+    outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
     // A re-read only helps a few misread pages; when most pages fail the photo itself is the problem and a second call just doubles the bill.
-    const rereadable = [...outcome.failed].filter((page) => !known.has(page));
-    if (rereadable.length && (escalate || images.length <= 8 || outcome.failed.size <= Math.max(2, images.length / 2))) {
+    const rereadable = [...outcome.failed];
+    if (rereadable.length && !lastError && (escalate || images.length <= 8 || outcome.failed.size <= Math.max(2, images.length / 2))) {
       // One re-read of just the failing pages; kept only if it leaves no more failing pages than before.
       // Rows are replaced wholesale, never edited.
       const before = new Map(pageResults);
       const failedBefore = outcome.failed.size;
       escalated = rereadable;
-      await read(rereadable, escalate ?? provider); // pages the code already read are only flagged, not paid for again
-      outcome = buildStatement(pageResults, meta, usages, provider.name);
+      await read(rereadable, escalate ?? provider);
+      outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
       if (outcome.failed.size > failedBefore) {
         pageResults.clear();
         for (const [page, value] of before) pageResults.set(page, value);
-        outcome = buildStatement(pageResults, meta, usages, provider.name);
+        outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
       }
+    }
+    for (const [page, result] of [...pageResults]) {
+      if (!result.missing) continue;
+      pageResults.delete(page);
+      unread.add(page);
+    }
+    if (unread.size) {
+      const ocr = (await fillUnread?.(unreadList())) ?? new Map();
+      for (const [page, rows] of ocr) {
+        pageResults.set(page, { rows, pageTotals: null });
+        unread.delete(page);
+      }
+      outcome = buildStatement(pageResults, meta, usages, provider.name, unreadList());
+      outcome.statement.unreadPages = unreadList();
+      if (ocr.size) outcome.statement.logs.push({ level: "info", stage: "ai", message: `Page(s) ${[...ocr.keys()].join(", ")} were read by OCR, not by the AI reader.` });
     }
   } finally {
     // Counts and money only, never statement contents.
@@ -282,4 +316,4 @@ async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map
   return statement;
 }
 
-export { aiFallbackEnabled, aiMaxPages, bankReaders, readStatementWithAi };
+export { aiFallbackEnabled, aiMaxPages, bankReaders, readStatementWithAi, unreadReason };

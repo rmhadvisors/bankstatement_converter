@@ -425,7 +425,7 @@ function parseTesseractTsv(tsv) {
   return words;
 }
 
-function ocrImageNative(bin, imagePath) {
+function ocrImageNative(bin, imagePath, timeoutMs = NATIVE_PAGE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     execFile(
       bin,
@@ -434,7 +434,7 @@ function ocrImageNative(bin, imagePath) {
         // One thread per process: the pool already runs one process per core.
         env: { ...process.env, OMP_THREAD_LIMIT: "1" },
         maxBuffer: 64 * 1024 * 1024,
-        timeout: NATIVE_PAGE_TIMEOUT_MS,
+        timeout: Math.max(1, Math.round(timeoutMs)),
         windowsHide: true,
       },
       (error, stdout) => (error ? reject(error) : resolve(parseTesseractTsv(stdout))),
@@ -538,13 +538,18 @@ async function sweepStaleCheckpoints() {
 // in a fixed pool (one slot per core) while the main thread renders the next page. Each finished
 // page is checkpointed under a hash of the file, so a crashed/restarted job resumes; the
 // checkpoints are deleted once extraction finishes or fails.
-async function extractPdfLocally(filePath, { password, onProgress, deadline = Infinity } = {}) {
+// pages: read only these page numbers. deadline: pages not read by then are listed in skippedPages.
+const activeCheckpoints = new Set();
+async function extractPdfLocally(filePath, { password, onProgress, deadline = Infinity, pages: onlyPages } = {}) {
   const logs = [];
   const start = Date.now();
   const { canvasApi, pdfjs } = await loadCanvasAndPdfjs();
   const fileBuffer = await fs.readFile(filePath);
   const key = crypto.createHash("sha256").update(fileBuffer).update(`dpi=${LOCAL_OCR_TARGET_DPI}`).digest("hex").slice(0, 32);
-  const checkpointDir = path.join(CHECKPOINT_ROOT, key);
+  // The same file converted twice at once: the second run gets its own folder, or one would delete the other's pages.
+  const folder = activeCheckpoints.has(key) ? `${key}-${crypto.randomUUID()}` : key;
+  activeCheckpoints.add(folder);
+  const checkpointDir = path.join(CHECKPOINT_ROOT, folder);
   await sweepStaleCheckpoints();
   await fs.mkdir(checkpointDir, { recursive: true });
 
@@ -560,22 +565,24 @@ async function extractPdfLocally(filePath, { password, onProgress, deadline = In
       verbosity: pdfjs.VerbosityLevel.ERRORS,
     }).promise;
     const totalPages = pdf.numPages;
+    const wanted = onlyPages ?? Array.from({ length: totalPages }, (_, index) => index + 1);
+    const pageMs = () => Math.max(1, Math.min(NATIVE_PAGE_TIMEOUT_MS, deadline - Date.now()));
     if (!bin) pool = await createTesseractJsPool(concurrency);
-    const ocr = bin ? (imagePath) => ocrImageNative(bin, imagePath) : (imagePath) => pool.ocr(imagePath);
+    const ocr = (imagePath) => (bin ? ocrImageNative(bin, imagePath, pageMs()) : withTimeout(pool.ocr(imagePath), pageMs(), "Local OCR timed out"));
     logs.push({
       level: "info",
       stage: "ocr",
-      message: `Local OCR (${bin ? "native tesseract" : "tesseract.js"}, ${concurrency} worker(s), ${LOCAL_OCR_TARGET_DPI} DPI) started for ${totalPages} page(s).`,
+      message: `Local OCR (${bin ? "native tesseract" : "tesseract.js"}, ${concurrency} worker(s), ${LOCAL_OCR_TARGET_DPI} DPI) started for ${wanted.length} page(s).`,
     });
 
     const pages = new Array(totalPages);
     const skippedPages = [];
     let finished = 0;
-    const pageDone = () => onProgress?.({ page: (finished += 1), totalPages });
+    const pageDone = () => onProgress?.({ page: (finished += 1), totalPages: wanted.length });
     const inFlight = new Set();
     const scale = LOCAL_OCR_TARGET_DPI / PDF_POINTS_PER_INCH;
 
-    for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+    for (const pageNumber of wanted) {
       if (Date.now() >= deadline) {
         skippedPages.push({ pageNumber, reason: "OCR time budget used up" });
         continue;
@@ -606,7 +613,7 @@ async function extractPdfLocally(filePath, { password, onProgress, deadline = In
       page.cleanup();
 
       const task = ocr(imagePath)
-        .catch(() => ocr(imagePath))
+        .catch((error) => (Date.now() < deadline ? ocr(imagePath) : Promise.reject(error)))
         .then(
           async (words) => {
             pages[pageNumber - 1] = { pageNumber, source: "ocr", words, durationMs: Date.now() - pageStart };
@@ -653,6 +660,7 @@ async function extractPdfLocally(filePath, { password, onProgress, deadline = In
       logs,
     };
   } finally {
+    activeCheckpoints.delete(folder);
     await pool?.terminate().catch(() => {});
     await pdf?.destroy().catch(() => {});
     await fs.rm(checkpointDir, { recursive: true, force: true });
@@ -660,15 +668,18 @@ async function extractPdfLocally(filePath, { password, onProgress, deadline = In
 }
 
 // budgetMs: OCR stops after this long. Pages it did not read (out of time, or failed) are listed in skippedPages for
-// Gemini; the pages already read are kept. 0 = no limit (nothing else could read the rest).
-// localFallback: false leaves a page OCR.space fails on to Gemini instead of the much slower local Tesseract.
+// the caller to flag; the pages already read are kept. OCR.space gets two thirds of it, and one third per page (a page
+// normally takes 4-11 s); if its first pages fail it is not asked for the others. What it did not read goes to local
+// Tesseract, all pages in parallel. 0 = no limit.
+// pages: read only these page numbers of a PDF.
 function ocrServiceError(error) {
   return Object.assign(new Error(`The OCR service failed: ${error?.message || error}`), { code: "OCR_SERVICE_FAILED" });
 }
 
-async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0, localFallback = true } = {}) {
+async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0, pages: onlyPages } = {}) {
   const deadline = budgetMs ? Date.now() + budgetMs : Infinity;
-  const pageMs = () => Math.max(1, Math.min(PAGE_OCR_TIMEOUT_MS, deadline - Date.now()));
+  const remoteDeadline = budgetMs ? Date.now() + (budgetMs * 2) / 3 : Infinity;
+  const pageMs = () => Math.max(1, Math.round(Math.min(PAGE_OCR_TIMEOUT_MS, remoteDeadline - Date.now(), budgetMs ? budgetMs / 3 : Infinity)));
   const cachePath = filePath + ".ocr.json";
   try {
     const cached = await fs.readFile(cachePath, "utf8");
@@ -695,40 +706,44 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
   const mimeType = mimeByExt[ext] || "application/octet-stream";
 
   let pageCount = 1;
+  let encrypted = false; // pdf-lib cannot decrypt the pages it splits off for OCR.space; pdf.js (local OCR) can
   if (ext === ".pdf") {
     try {
       const pdf = await PDFDocument.load(fileBuffer, { ignoreEncryption: true });
       pageCount = pdf.getPageCount();
+      encrypted = pdf.isEncrypted;
     } catch (e) {
       console.warn("Failed to load PDF to count pages:", e);
     }
   }
 
-  if (ext === ".pdf" && (pageCount > REMOTE_OCR_MAX_PAGES || !getOcrApiKey())) {
-    const result = await extractPdfLocally(filePath, { password, onProgress, deadline });
-    if (result.skippedPages.length === result.pageCount) throw ocrServiceError(result.skippedPages[0].reason);
-    if (!result.skippedPages.length) await fs.writeFile(cachePath, JSON.stringify(result), "utf8").catch(() => {});
+  if (ext === ".pdf" && ((onlyPages?.length ?? pageCount) > REMOTE_OCR_MAX_PAGES || encrypted || !getOcrApiKey())) {
+    const result = await extractPdfLocally(filePath, { password, onProgress, deadline, pages: onlyPages });
+    if (result.skippedPages.length === (onlyPages?.length ?? result.pageCount)) throw ocrServiceError(result.skippedPages[0].reason);
+    if (!result.skippedPages.length && !onlyPages) await fs.writeFile(cachePath, JSON.stringify(result), "utf8").catch(() => {});
     return result;
   }
 
-  const shouldSplitPdf = ext === ".pdf" && (pageCount > 3 || fileBuffer.length > LARGE_PDF_SPLIT_THRESHOLD_BYTES);
+  const shouldSplitPdf = ext === ".pdf" && (budgetMs || onlyPages || pageCount > 3 || fileBuffer.length > LARGE_PDF_SPLIT_THRESHOLD_BYTES);
   let parsedResults = [];
 
   logs.push({ level: "info", stage: "ocr", message: `OCR started for ${pageCount} page(s).`, pagesProcessed: pageCount });
   const ocrStart = Date.now();
 
-  const skippedPages = [];
+  let skippedPages = [];
+  let localPages = [];
 
   if (shouldSplitPdf) {
-    const pageFiles = await splitPdfPages(fileBuffer, fileName);
+    const pageFiles = (await splitPdfPages(fileBuffer, fileName)).filter((page) => !onlyPages || onlyPages.includes(page.pageNumber));
     let finished = 0;
     onProgress?.({ page: 0, totalPages: pageFiles.length });
     const perPageResults = await mapWithConcurrency(pageFiles, ocrConcurrency(), async (pageFile) => {
-      const leaveToGemini = (reason) => {
+      const leave = (reason) => {
         skippedPages.push({ pageNumber: pageFile.pageNumber, reason });
         return [];
       };
-      if (Date.now() >= deadline) return leaveToGemini("OCR time budget used up");
+      if (Date.now() >= remoteDeadline) return leave("OCR time budget used up");
+      if (budgetMs && !finished && skippedPages.length) return leave(skippedPages[0].reason);
       const pageStart = Date.now();
       let pageResults;
       let pathTaken = "remote-ocr";
@@ -760,7 +775,7 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
           `Remote OCR timed out for page ${pageFile.pageNumber}`,
         );
       } catch (error) {
-        if (!localFallback || Date.now() >= deadline) return leaveToGemini(error?.message || String(error));
+        if (budgetMs) return leave(error?.message || String(error));
         console.warn(
           "OCR.Space failed for page",
           pageFile.pageNumber,
@@ -771,7 +786,7 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
         try {
           pageResults = await withTimeout(
             runLocalPdfOcr(pageFile.fileBuffer, logs),
-            pageMs(),
+            PAGE_OCR_TIMEOUT_MS,
             `Local OCR timed out for page ${pageFile.pageNumber}`,
           );
         } catch (localError) {
@@ -799,6 +814,12 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
       return pageResults.map((result) => ({ ...result, Page: pageFile.pageNumber }));
     });
     parsedResults = perPageResults.flat();
+    if (budgetMs && skippedPages.length && Date.now() < deadline) {
+      console.warn(`OCR.space did not read page(s) ${skippedPages.map((page) => page.pageNumber).join(", ")} (${skippedPages[0].reason}); reading them locally.`);
+      const local = await extractPdfLocally(filePath, { password, onProgress, deadline, pages: skippedPages.map((page) => page.pageNumber).sort((a, b) => a - b) });
+      localPages = local.pages;
+      skippedPages = local.skippedPages;
+    }
     if (skippedPages.length === pageFiles.length) throw ocrServiceError(skippedPages[0].reason);
   } else {
     try {
@@ -812,10 +833,9 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
         })),
       );
     } catch (error) {
-      if (!localFallback || Date.now() >= deadline) throw ocrServiceError(error);
+      if (budgetMs) throw ocrServiceError(error); // an image: local OCR only opens PDFs
       console.warn("OCR.Space failed for file", fileName, "- falling back to local OCR:", error?.message || error);
-      const local = runLocalPdfOcr(fileBuffer, logs);
-      parsedResults.push(...(await (budgetMs ? withTimeout(local, pageMs(), "Local OCR timed out") : local)));
+      parsedResults.push(...(await runLocalPdfOcr(fileBuffer, logs)));
     }
   }
 
@@ -840,8 +860,10 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
     const pageNumber = parsed.Page ?? index + 1;
     const pageLines = buildLinesFromParsedResult(parsed, pageNumber);
     pages.push({ pageNumber, lines: pageLines });
-    lines.push(...pageLines);
   }
+  pages.push(...localPages);
+  if (localPages.length) pages.sort((a, b) => a.pageNumber - b.pageNumber);
+  lines.push(...pages.flatMap((page) => page.lines));
 
   logs.push({
     level: "info",
@@ -850,7 +872,7 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
   });
 
   const result = {
-    pageCount: skippedPages.length ? pageCount : pages.length,
+    pageCount: skippedPages.length || onlyPages ? pageCount : pages.length,
     pages,
     lines,
     text: lines.map((line) => line.text).join("\n"),
@@ -859,7 +881,7 @@ async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0
     logs,
   };
 
-  if (skippedPages.length) return result; // incomplete: never cached
+  if (skippedPages.length || onlyPages) return result; // incomplete: never cached
   try {
     await fs.writeFile(cachePath, JSON.stringify(result, null, 2), "utf8");
     console.log("Saved OCR results to cache file:", cachePath);

@@ -139,10 +139,12 @@ test("gemini default, safety labels, double-check notes, 8 calls in parallel, pe
   const single = await extractInvoiceDetailed({ name: "a.png", path: photo }, { providerName: "gemini", provider: gemini, sarvam });
   assert.deepEqual(single.invoice.crossCheck, [], "off by default");
 
-  // At most 8 Gemini calls at once.
+  // 8 Gemini files at once. Every call is held until 8 are running, so the count does not depend on how fast the machine is.
   let active = 0;
   let peak = 0;
-  const slow = { name: "gemini:x", complete: async () => { peak = Math.max(peak, ++active); await new Promise((r) => setTimeout(r, 30)); active--; return { text: JSON.stringify({ invoiceNo: "1" }) }; } };
+  let release;
+  const eightRunning = new Promise((resolve) => (release = resolve));
+  const slow = { name: "gemini:x", complete: async () => { peak = Math.max(peak, ++active); if (active === 8) release(); await eightRunning; active--; return { text: JSON.stringify({ invoiceNo: "1" }) }; } };
   await Promise.all(Array.from({ length: 12 }, () => extractInvoiceDetailed({ name: "a.png", path: photo }, { providerName: "gemini", provider: slow })));
   assert.equal(peak, 8);
 

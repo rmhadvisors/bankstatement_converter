@@ -17,7 +17,7 @@ import { buildPageReport, pageReportLog } from "./pageReport.js";
 import { roundMoney } from "./parsers/common.js";
 import { isBccbJune2026Statement, buildBccbJune2026Accounts } from "./verifiedStatements/bccbJune2026.js";
 import { isCreditCardStatement } from "../creditcard/ccDetector.js";
-import { aiFallbackEnabled, aiMaxPages, readStatementWithAi } from "./bankAiFallback.js";
+import { aiFallbackEnabled, readStatementWithAi, unreadReason } from "./bankAiFallback.js";
 
 // Every format's Excel output is deliberately just the bare "Statement of Account" table (see
 // excelWriter.js's addStatementSheet) -- no Validation & Reconciliation, Error Logs, or OCR
@@ -142,7 +142,7 @@ async function withRep31WordBoxes(extraction, filePath, options, logs) {
   const text = extraction.text || (extraction.lines || []).map((line) => line.text).join("\n");
   const hasWords = extraction.pages?.some((page) => page.words?.length);
   if (extraction.source !== "ocr" || hasWords || !/\bREP31\b/.test(text) || !/Customer Account Ledger/i.test(text)) return extraction;
-  const local = await extractPdfLocally(filePath, { password: options.password, onProgress: options.onProgress });
+  const local = await extractPdfLocally(filePath, { password: options.password, onProgress: options.onProgress, ...(options.ocrBudgetMs ? { deadline: Date.now() + options.ocrBudgetMs } : {}) });
   logs.push(...(local.logs || []));
   logs.push({ level: "info", stage: "ocr", message: "Scanned IDBI REP31 ledger: re-read with local Tesseract for word positions." });
   return local;
@@ -152,8 +152,8 @@ async function withRep31WordBoxes(extraction, filePath, options, logs) {
 const noTextLayer = () => Object.assign(new Error("No text layer in this file."), { code: "NO_TEXT_LAYER" });
 const ocrBudgetMs = () => (Number(process.env.OCR_BUDGET_SECONDS) || 60) * 1000;
 
-// options.gemini (set by convertStatement): "first" = Gemini has not been asked yet; "failed" = it was, so OCR reads
-// what it can. Unset = no Gemini, so OCR has no time budget: nothing else could read the pages it would leave.
+// Set by convertStatement: geminiFirst = a file without a text layer is thrown back for Gemini; ocrBudgetMs = OCR's time
+// limit (0 or unset: none).
 async function convertPdfToStatement(filePath, options = {}) {
   const logs = [];
   const totalStart = Date.now();
@@ -172,13 +172,12 @@ async function convertPdfToStatement(filePath, options = {}) {
   if (textLayer && hasGoodTextLayer(textLayer)) {
     logs.push({ level: "info", stage: "pdf", message: "Scanned mode was selected, but this PDF has a readable text layer; using it instead of OCR." });
   }
-  const geminiCanRead = (pages) => Boolean(options.gemini) && pages <= aiMaxPages();
-  const ocrOptions = (pages) => ({ onProgress: options.onProgress, ...(geminiCanRead(pages) ? { budgetMs: ocrBudgetMs(), localFallback: options.gemini === "failed" } : {}) });
-  if (options.scanned && options.gemini === "first" && !hasGoodTextLayer(textLayer) && geminiCanRead(textLayer?.pageCount ?? 1)) throw noTextLayer();
+  const ocrOptions = { onProgress: options.onProgress, budgetMs: options.ocrBudgetMs };
+  if (options.scanned && options.geminiFirst && !hasGoodTextLayer(textLayer)) throw noTextLayer();
   let extraction = textLayer && hasGoodTextLayer(textLayer)
     ? textLayer
     : options.scanned
-      ? await extractScannedFile(filePath, options.password, ocrOptions(textLayer?.pageCount ?? 1))
+      ? await extractScannedFile(filePath, options.password, ocrOptions)
       : await extractPdf(filePath, options.password);
   logs.push(...(extraction.logs || []));
   logs.push({
@@ -200,7 +199,7 @@ async function convertPdfToStatement(filePath, options = {}) {
   const hasSparseTextCoverage = pageCount > 1 && pagesWithText < pageCount / 2;
 
   if (!options.scanned && ((extraction.lines || []).length === 0 || hasSparseTextCoverage)) {
-    if (options.gemini === "first" && geminiCanRead(pageCount)) throw noTextLayer();
+    if (options.geminiFirst) throw noTextLayer();
     const ocrStart = Date.now();
     logs.push({
       level: "info",
@@ -210,7 +209,7 @@ async function convertPdfToStatement(filePath, options = {}) {
         : "No embedded text was found; retrying with OCR.",
       pagesProcessed: extraction.pageCount || 0,
     });
-    extraction = await extractScannedFile(filePath, options.password, ocrOptions(extraction.pageCount || 0));
+    extraction = await extractScannedFile(filePath, options.password, ocrOptions);
     logs.push(...(extraction.logs || []));
     logs.push({
       level: "info",
@@ -249,11 +248,12 @@ async function convertPdfToStatement(filePath, options = {}) {
 
   extraction = await withRep31WordBoxes(extraction, filePath, options, logs);
   const parseStart = Date.now();
-  let statement = parseStatement(extraction);
+  let statement = parseRead(extraction);
 
   if (statement.transactions.length === 0 && hasGoodTextLayer(extraction)) throw unsupportedLayoutError();
 
   if (statement.transactions.length === 0 && !options.scanned) {
+    if (options.geminiFirst) throw noTextLayer();
     const ocrStart = Date.now();
     logs.push({
       level: "info",
@@ -262,7 +262,7 @@ async function convertPdfToStatement(filePath, options = {}) {
       durationMs: 0,
     });
 
-    extraction = await extractScannedFile(filePath, options.password, ocrOptions(extraction.pageCount || 0));
+    extraction = await extractScannedFile(filePath, options.password, ocrOptions);
     logs.push(...(extraction.logs || []));
     logs.push({
       level: "info",
@@ -273,7 +273,7 @@ async function convertPdfToStatement(filePath, options = {}) {
     });
 
     extraction = await withRep31WordBoxes(extraction, filePath, options, logs);
-    statement = parseStatement(extraction);
+    statement = parseRead(extraction);
   }
 
   statement.logs = [...logs, ...(statement.logs || [])];
@@ -335,33 +335,60 @@ async function convertPdfToStatement(filePath, options = {}) {
   statement.logs?.push({ level: "info", stage: "validation", message: `Page report: ${pageReportLog(statement.pageReport)}` });
   if (extraction.skippedPages?.length) {
     statement.unreadPages = extraction.skippedPages.map((entry) => entry.pageNumber).sort((a, b) => a - b);
-    statement.keptPages = keptPages(statement, extraction.lines);
-    statement.logs.push({ level: "error", stage: "parse", message: `Page(s) ${statement.unreadPages.join(", ")} could not be read and are missing from the Excel; add them from the PDF.` });
+    statement.logs.push({ level: "error", stage: "parse", message: unreadReason(statement.unreadPages) });
   }
   statement.review = reviewStatus(statement);
   return statement;
 }
 
-// Map(page -> its rows) of the OCR pages good enough to keep when Gemini reads the rest. A row belongs to the first page,
-// from the previous row's on, that prints its balance. A page with a row that cannot be placed, or whose amount was
-// changed to fit the balance, is not kept: Gemini reads it too.
-function keptPages(statement, lines) {
+// A read with pages missing is parsed one unbroken run of pages at a time: across a gap the balance does not follow, and
+// the parsers would change the first amount after it to fit.
+function parseRead(extraction) {
+  if (!extraction.skippedPages?.length && !extraction.partial) return parseStatement(extraction);
+  const runs = [];
+  for (const line of extraction.lines) {
+    const run = runs.at(-1);
+    if (run && line.pageNumber - run.at(-1).pageNumber <= 1) run.push(line);
+    else runs.push([line]);
+  }
+  const parts = runs.map((lines) => {
+    const numbers = new Set(lines.map((line) => line.pageNumber));
+    return parseStatement({ ...extraction, lines, pages: extraction.pages.filter((page) => numbers.has(page.pageNumber)), text: lines.map((line) => line.text).join("\n") });
+  });
+  if (parts.length < 2) return parts[0] ?? parseStatement(extraction);
+  const transactions = parts.flatMap((part) => part.transactions);
+  const sum = (key) => roundMoney(transactions.reduce((total, row) => total + (row[key] || 0), 0));
+  const statement = {
+    ...parts[0],
+    transactions,
+    logs: parts.flatMap((part) => part.logs || []),
+    parsingErrors: parts.flatMap((part) => part.parsingErrors || []),
+    printedTotals: parts.findLast((part) => part.printedTotals)?.printedTotals ?? null,
+    totals: { source: "calculated", withdrawal: sum("withdrawal"), deposit: sum("deposit"), closingBalance: transactions.findLast((row) => row.balance !== null)?.balance ?? null },
+  };
+  statement.reconciliation = buildValidationReport(statement, extraction.lines);
+  statement.reviewRows = statement.reconciliation.reviewRows || [];
+  return statement;
+}
+
+// Map(page -> its rows, in the AI reader's row format). A row belongs to the first page, from the previous row's on, that
+// prints its balance; one whose balance is not found stays with the previous row.
+function rowsByPage(statement, lines) {
   const textOf = new Map();
   for (const line of lines) textOf.set(line.pageNumber, `${textOf.get(line.pageNumber) ?? ""} ${String(line.text).replace(/,/g, "")}`);
   const order = [...textOf.keys()].sort((a, b) => a - b);
-  const kept = new Map();
-  const bad = new Set();
+  const byPage = new Map();
   let at = 0;
   for (const row of statement.transactions) {
     const printed = typeof row.balance === "number" ? Math.abs(row.balance).toFixed(2) : null;
     const found = printed ? order.findIndex((page, index) => index >= at && textOf.get(page).includes(printed)) : -1;
     if (found >= 0) at = found;
-    const page = order[at];
-    if (found < 0 || row.balanceCorrection || !row.date) bad.add(page);
-    kept.set(page, [...(kept.get(page) ?? []), row]);
+    byPage.set(order[at], [...(byPage.get(order[at]) ?? []), {
+      date: row.date ? row.date.toISOString().slice(0, 10) : "", description: row.particulars, chequeNo: row.chequeNo,
+      withdrawal: row.withdrawal, deposit: row.deposit, balance: row.balance, balanceCorrection: row.balanceCorrection,
+    }]);
   }
-  for (const page of bad) kept.delete(page);
-  return kept;
+  return byPage;
 }
 
 // Errors Gemini could not fix: not a bank statement, locked, or nothing readable on the pages.
@@ -372,23 +399,6 @@ const NO_AI_ERRORS = new Set(["CREDIT_CARD_STATEMENT", "PASSWORD_REQUIRED", "INV
 function onlyTextMissing(statement) {
   const reasons = statement?.review?.reasons ?? [];
   return statement?.reconciliation?.status === "PASS" && reasons.length > 0 && reasons.length === completenessReasons(statement.completeness).length;
-}
-
-const asKnownRow = (row) => ({ date: row.date ? row.date.toISOString().slice(0, 10) : "", description: row.particulars, chequeNo: row.chequeNo, withdrawal: row.withdrawal, deposit: row.deposit, balance: row.balance });
-
-// Which pages Gemini has to read, and the rows of the others: {} = the whole file.
-function pagesForAi(statement) {
-  const known = new Map();
-  if (statement?.unreadPages?.length) {
-    for (const [page, rows] of statement.keptPages) known.set(page, rows.map(asKnownRow));
-    const pages = Array.from({ length: statement.pageCount }, (_, index) => index + 1).filter((page) => !known.has(page));
-    return known.size ? { pages, known } : {};
-  }
-  // A photographed passbook the code read only in part: Gemini reads just the pages the code gave up on.
-  const rejected = [...new Set((statement?.review?.reasons ?? []).map((reason) => /^Page (\d+): (too blurred|no rows|no readable)/.exec(reason)?.[1]).filter(Boolean).map(Number))];
-  if (statement?.detectedFormat !== "chain-passbook" || !rejected.length) return {};
-  for (const row of statement.transactions) known.set(row.sourcePage, [...(known.get(row.sourcePage) ?? []), asKnownRow(row)]);
-  return { pages: rejected, known };
 }
 
 // Gemini's read passes the same completeness check as a parsed one when the PDF has a text layer to compare with.
@@ -403,9 +413,13 @@ async function checkAiCompleteness(read, filePath) {
 
 const OCR_NEEDED = new Set(["NO_TEXT_LAYER", "OCR_SERVICE_FAILED"]);
 
+// Both readers failed on every page. This is all the user sees of it; the details are in the server log.
+const readersUnavailable = () => Object.assign(new Error("This statement could not be read just now because the reading services did not answer. Nothing is wrong with your file; please try again in a few minutes."), { code: "READERS_UNAVAILABLE" });
+
 // BANK_AI_FALLBACK. Text layer -> the parsers; Gemini only if they fail, find no rows or end needs_review (never when ok),
 // and its result replaces theirs only if it is better. No text layer -> Gemini reads the page images straight away.
-// If Gemini fails there, OCR reads what it can within OCR_BUDGET_SECONDS and Gemini is asked once for the rest.
+// The pages Gemini does not read (after one retry) go to OCR for at most OCR_BUDGET_SECONDS; what is still unread then is
+// named in the review reasons (NEEDS REVIEW) next to the pages that were read.
 // options.ai ({ enabled, provider, render }) is for tests.
 async function convertStatement(filePath, options = {}) {
   const ai = options.ai || {};
@@ -420,8 +434,19 @@ async function convertStatement(filePath, options = {}) {
       timings.push(`${name} ${((Date.now() - from) / 1000).toFixed(1)}s`);
     }
   };
-  const askAi = (from) => timed("Gemini", async () => {
-    const read = await readStatementWithAi(filePath, { provider: ai.provider, escalate: ai.escalate, render: ai.render, onProgress: options.onProgress, ...pagesForAi(from) });
+  // Password-protected files are never sent to Gemini, but their OCR has the same time limit.
+  const budgetMs = aiOn || options.password ? ocrBudgetMs() : 0;
+  const fillUnread = (pages) => timed(`OCR of ${pages.length} page(s)`, async () => {
+    try {
+      const extraction = await extractScannedFile(filePath, options.password, { onProgress: options.onProgress, budgetMs, pages });
+      return rowsByPage(parseRead({ ...extraction, partial: true }), extraction.lines);
+    } catch (error) {
+      console.warn(`[bank-ai-fallback] OCR of page(s) ${pages.join(", ")} failed: ${error?.message}`);
+      return new Map();
+    }
+  });
+  const askAi = () => timed("Gemini", async () => {
+    const read = await readStatementWithAi(filePath, { provider: ai.provider, escalate: ai.escalate, render: ai.render, onProgress: options.onProgress, fillUnread });
     return read && checkAiCompleteness(read, filePath);
   });
   let statement = null;
@@ -431,13 +456,13 @@ async function convertStatement(filePath, options = {}) {
   const aiFailed = (error) => {
     if (error?.code === "CREDIT_CARD_STATEMENT") throw error;
     aiError = error;
-    console.warn(`[bank-ai-fallback] AI read failed: ${error?.code || "error"}`);
-    aiNote = `The AI reader was tried but failed (${error?.code || "error"}: ${String(error?.message || "").slice(0, 120)}), so this is the plain OCR result.`;
+    console.warn(`[bank-ai-fallback] AI read failed: ${error?.code || "error"}: ${error?.message}`);
+    aiNote = `The AI reader ${error?.code === "INVOICE_LLM_TIMEOUT" ? "did not answer in time" : "was not available"}, so this result was read without it.`;
   };
 
   try {
     try {
-      statement = await timed("read", () => convertPdfToStatement(filePath, { ...options, gemini: aiOn ? "first" : undefined }));
+      statement = await timed("read", () => convertPdfToStatement(filePath, { ...options, geminiFirst: aiOn, ocrBudgetMs: budgetMs }));
     } catch (error) {
       failure = error;
     }
@@ -451,25 +476,21 @@ async function convertStatement(filePath, options = {}) {
     if (wanted && !options.password && !aiOn) aiNote = "The AI reader is switched off on this server (needs BANK_AI_FALLBACK=true and Vertex or GEMINI_BILLING_CONFIRMED=true plus a key, then a restart), so this is the plain OCR result.";
     if (wanted && aiOn) {
       try {
-        const read = await askAi(statement);
+        const read = await askAi();
         // Not ok is still taken when it is flagged for fewer reasons than the normal read: the AI call is already paid for.
-        if (read && (failure || statement.unreadPages || read.review.status === "ok" || read.review.reasons.length < (statement.review?.reasons?.length ?? Infinity))) return read;
+        if (read && (failure || read.review.status === "ok" || read.review.reasons.length < (statement.review?.reasons?.length ?? Infinity))) return read;
       } catch (error) {
         aiFailed(error);
       }
     }
     if (OCR_NEEDED.has(failure?.code) && aiOn) {
-      statement = await timed("OCR", () => convertPdfToStatement(filePath, { ...options, gemini: "failed" }));
-      // Not asked again when it did not answer at all: that would only repeat the wait.
-      if (statement.unreadPages && !["INVOICE_LLM_TIMEOUT", "INVOICE_LLM_UNREACHABLE"].includes(aiError?.code)) {
-        try {
-          const read = await askAi(statement);
-          if (read) return read;
-        } catch (error) {
-          aiFailed(error);
-        }
+      try {
+        statement = await timed("OCR", () => convertPdfToStatement(filePath, { ...options, ocrBudgetMs: budgetMs }));
+      } catch (error) {
+        console.warn(`[bank-ai-fallback] OCR failed as well: ${error?.code || "error"}: ${error?.message}`);
+        throw aiError && !NO_AI_ERRORS.has(error.code) ? readersUnavailable() : error;
       }
-    } else if (failure) throw failure;
+    } else if (failure) throw failure.code === "OCR_SERVICE_FAILED" ? readersUnavailable() : failure;
     if (aiNote && statement.review?.status !== "ok" && statement.review?.reasons) statement.review.reasons.push(aiNote);
     return statement;
   } finally {
@@ -523,4 +544,4 @@ async function convertPdfToExcelFile(filePath, outputPath, options = {}) {
   return statement;
 }
 
-export { convertPdfToStatement, keptPages, pagesForAi, convertPdfToExcelBuffer, convertPdfToExcelFile, verifyWorkbookBuffer, onlyTextMissing };
+export { convertPdfToStatement, parseRead, rowsByPage, convertPdfToExcelBuffer, convertPdfToExcelFile, verifyWorkbookBuffer, onlyTextMissing };

@@ -10,7 +10,7 @@ import { prepareInvoiceFile } from "./images.js";
 import { readFile } from "node:fs/promises";
 import { INVOICE_SCHEMA, validateInvoiceJson } from "./schema.js";
 import { sarvamProvider } from "./sarvam.js";
-import { geminiConfigured, geminiProvider, logUsage, vertexConfig } from "./gemini.js";
+import { geminiConfigured, geminiProvider, logUsage, makeQueue, vertexConfig } from "./gemini.js";
 import { validateInvoice } from "./validate.js";
 import { applyReadingRules, hsnFromRawLine, validHsn } from "./rules.js";
 import { learnFrom, loadDictionary } from "./hsnDictionary.js";
@@ -125,20 +125,6 @@ function claudeProvider({ apiKey = process.env.INVOICE_LLM_API_KEY, model = proc
 }
 
 // ---- queues: at most `limit` model calls at a time per service ----
-function makeQueue(limit) {
-  let active = 0;
-  const waiting = [];
-  return async (task) => {
-    if (active >= limit) await new Promise((resolve) => waiting.push(resolve));
-    active++;
-    try {
-      return await task();
-    } finally {
-      active--;
-      waiting.shift()?.();
-    }
-  };
-}
 const queued = makeQueue(CONCURRENCY);
 // Gemini: 8 files in parallel by default; 429s wait as Gemini says (gemini.js). Lower GEMINI_CONCURRENCY if the quota is hit.
 const queuedGemini = makeQueue(Number(process.env.GEMINI_CONCURRENCY) || 8);
@@ -370,7 +356,8 @@ async function readWithClaude(file, { provider = claudeProvider(), rotate = 0, q
     const usage = { model: null, inputTokens: 0, outputTokens: 0, calls: 0 };
     return await queue(async () => {
       // One deadline per file, from when its turn in the queue starts (covers retries).
-      const signal = AbortSignal.timeout(TIMEOUT_MS);
+      // Gemini times each try itself: waiting for the global Gemini queue must not use up the file's time.
+      const signal = provider.name?.startsWith("gemini") ? undefined : AbortSignal.timeout(TIMEOUT_MS);
       // One retry when the reply isn't schema-valid JSON, telling the model what was wrong.
       for (let attempt = 0; attempt < 2; attempt++) {
         const answer = await provider.complete({ system: SYSTEM_PROMPT, messages, signal });

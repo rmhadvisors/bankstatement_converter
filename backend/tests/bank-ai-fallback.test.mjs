@@ -7,7 +7,7 @@ import test from "node:test";
 import ExcelJS from "exceljs";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 
-import { convertPdfToExcelBuffer, keptPages, pagesForAi } from "../src/parsers/converter.js";
+import { convertPdfToExcelBuffer, parseRead, rowsByPage } from "../src/parsers/converter.js";
 import { extractScannedFile } from "../src/parsers/ocrExtractor.js";
 import { readStatementWithAi } from "../src/parsers/bankAiFallback.js";
 
@@ -151,7 +151,7 @@ test("a scan goes straight to Gemini, OCR only if Gemini fails", async (t) => {
   const ocr = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 403 }));
   const warnings = [];
   t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
-  const usedLocalOcr = () => warnings.some((line) => line.includes("falling back to local OCR"));
+  const usedLocalOcr = () => warnings.some((line) => line.includes("reading them locally"));
 
   const progress = [];
   const { statement } = await convertPdfToExcelBuffer(path, { scanned: true, onProgress: (p) => progress.push(p), ai: { enabled: true, provider: fakeProvider(saved("read-ok.json")), render } });
@@ -161,11 +161,14 @@ test("a scan goes straight to Gemini, OCR only if Gemini fails", async (t) => {
   assert.equal(ocr.mock.callCount(), 0, "OCR was called for a file Gemini reads");
 
   const broken = { name: "fake", complete: async () => { throw new Error("Gemini is down"); } };
-  await convertPdfToExcelBuffer(path, { scanned: true, ai: { enabled: true, provider: broken, render } }).catch((error) => assert.notEqual(error.code, "OCR_SERVICE_FAILED"));
+  await convertPdfToExcelBuffer(path, { scanned: true, ai: { enabled: true, provider: broken, render } }).catch((error) => {
+    assert.equal(error.code, "READERS_UNAVAILABLE");
+    assert.doesNotMatch(error.message, /Gemini|OCR|403|status/);
+  });
   assert.equal(usedLocalOcr(), true);
 });
 
-test("OCR time budget: pages already read are kept, the rest are listed for Gemini", async (t) => {
+test("OCR time budget: pages already read are kept", async (t) => {
   const doc = await PDFDocument.create();
   for (let i = 0; i < 6; i++) doc.addPage();
   const path = join(mkdtempSync(join(tmpdir(), "ocr-budget-")), "scan.pdf");
@@ -179,20 +182,104 @@ test("OCR time budget: pages already read are kept, the rest are listed for Gemi
     ? Promise.resolve(Response.json({ ParsedResults: [{ ParsedText: "01-05-2025 ROW 10.00 110.00" }] }))
     : new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))));
   const from = Date.now();
-  const result = await extractScannedFile(path, "", { budgetMs: 1500, localFallback: false });
-  assert.ok(Date.now() - from < 5000);
+  const result = await extractScannedFile(path, "", { budgetMs: 600 });
+  assert.ok(Date.now() - from < 20_000, "the hanging pages were waited for");
   assert.equal(result.pageCount, 6);
-  assert.deepEqual(result.pages.map((page) => page.pageNumber), [1, 2]);
-  assert.deepEqual(result.skippedPages.map((page) => page.pageNumber).sort(), [3, 4, 5, 6]);
+  assert.deepEqual(result.lines.filter((line) => line.text.includes("110.00")).map((line) => line.pageNumber), [1, 2]);
 });
 
-test("kept OCR pages: only pages whose rows are placed and unchanged; Gemini gets all the others", () => {
-  const row = (balance, extra) => ({ date: new Date("2025-05-01T00:00:00Z"), particulars: "x", withdrawal: 10, deposit: null, balance, ...extra });
-  const transactions = [row(1100), row(1090), row(1080, { balanceCorrection: "printed debit 1.00 changed" })];
-  const lines = [{ pageNumber: 1, text: "a 1,100.00" }, { pageNumber: 1, text: "b 1,090.00" }, { pageNumber: 3, text: "c 1,080.00" }];
-  const kept = keptPages({ transactions }, lines);
-  assert.deepEqual([...kept.keys()], [1]);
-  const { pages, known } = pagesForAi({ unreadPages: [2, 4], keptPages: kept, pageCount: 4 });
-  assert.deepEqual(pages, [2, 3, 4]);
-  assert.equal(known.get(1).length, 2);
+// One deposit of 10 per page, balance 100 + 10 x page. failing(pages) -> true makes that call time out.
+const perPage = (page) => ({ date: `2025-05-${String(page).padStart(2, "0")}`, description: `row ${page}`, chequeNo: null, withdrawal: null, deposit: 10, balance: 100 + 10 * page });
+const pagesProvider = (failing) => {
+  const provider = {
+    name: "fake",
+    asked: [],
+    async complete({ messages }) {
+      const pages = messages[0].content[0].text.match(/page numbers: ([\d, ]+)/)[1].split(", ").map(Number);
+      provider.asked.push(pages);
+      if (failing(pages)) throw Object.assign(new Error("Gemini did not finish within 120 s."), { code: "INVOICE_LLM_TIMEOUT" });
+      return { text: JSON.stringify({ openingBalance: 100, pages: pages.map((page) => ({ page, rows: [perPage(page)] })) }), usage };
+    },
+  };
+  return provider;
+};
+const renderPages = (count, totalPages = count) => async () => Object.assign(Array.from({ length: count }, () => ({ mediaType: "image/jpeg", data: Buffer.from("x") })), { totalPages });
+
+test("a Gemini call that fails costs only its own pages: OCR reads those, the rest is kept", async () => {
+  let wanted;
+  const fillUnread = async (pages) => ((wanted = pages), new Map(pages.map((page) => [page, [perPage(page)]])));
+  const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider: pagesProvider((pages) => pages.includes(5)), render: renderPages(12), fillUnread });
+  assert.deepEqual(wanted, [4, 5, 6]);
+  assert.equal(statement.transactions.length, 12);
+  assert.equal(statement.review.status, "ok");
+});
+
+test("pages neither Gemini nor OCR could read: NEEDS REVIEW with everything that was read", async () => {
+  const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider: pagesProvider((pages) => pages.includes(5)), render: renderPages(12), fillUnread: async () => new Map([[4, [perPage(4)]]]) });
+  assert.deepEqual(statement.transactions.map((row) => row.aiPage), [1, 2, 3, 4, 7, 8, 9, 10, 11, 12]);
+  assert.deepEqual(statement.unreadPages, [5, 6]);
+  assert.equal(statement.review.status, "needs_review");
+  assert.ok(statement.review.reasons.some((reason) => reason.startsWith("Page(s) 5, 6 could not be read")));
+});
+
+test("a scan over the page limit: Gemini reads up to the limit, OCR the rest", async () => {
+  let wanted;
+  const fillUnread = async (pages) => ((wanted = pages), new Map(pages.map((page) => [page, [perPage(page)]])));
+  const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider: pagesProvider(() => false), render: renderPages(6, 9), fillUnread });
+  assert.deepEqual(wanted, [7, 8, 9]);
+  assert.equal(statement.transactions.length, 9);
+  assert.equal(statement.review.status, "ok");
+});
+
+test("Gemini down: the remaining calls are not made one by one", async () => {
+  const provider = pagesProvider(() => true);
+  await assert.rejects(readStatementWithAi(pdf("bob-502.pdf"), { provider, render: renderPages(60) }), { code: "INVOICE_LLM_TIMEOUT" });
+  assert.ok(provider.asked.length <= 7, `${provider.asked.length} calls`); // 4 at once, at most 3 more before all 4 had failed
+});
+
+test("an encrypted scan is never split for OCR.space, and the time budget applies to it", async (t) => {
+  const ocr = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 403 }));
+  const read = await extractScannedFile(pdf("bob-502.pdf"), "", { budgetMs: 60_000, pages: [1, 2, 3] });
+  assert.equal(ocr.mock.callCount(), 0);
+  assert.deepEqual(read.pages.map((page) => page.pageNumber), [1, 2, 3]);
+  await assert.rejects(extractScannedFile(pdf("bob-502.pdf"), "", { budgetMs: 1 }), { code: "OCR_SERVICE_FAILED" });
+});
+
+test("rows read around a gap keep their printed amounts and their page", () => {
+  const line = (pageNumber, text) => ({ pageNumber, text, items: [] });
+  const header = "Date Particulars Debit Credit Balance";
+  const lines = [line(1, header), line(1, "01-05-2025 ONE 10.00 90.00"), line(1, "02-05-2025 TWO 10.00 80.00"), line(4, header), line(4, "09-05-2025 NINE 5.00 500.00"), line(4, "10-05-2025 TEN 5.00 495.00")];
+  const pages = [1, 4].map((pageNumber) => ({ pageNumber, lines: lines.filter((entry) => entry.pageNumber === pageNumber) }));
+  const statement = parseRead({ source: "ocr", pageCount: 4, lines, pages, text: "", skippedPages: [{ pageNumber: 2 }, { pageNumber: 3 }] });
+  assert.deepEqual(statement.transactions.map((row) => row.withdrawal ?? row.deposit), [10, 10, 5, 5]);
+  assert.deepEqual([...rowsByPage(statement, lines)].map(([page, rows]) => [page, rows.length]), [[1, 2], [4, 2]]);
+});
+
+test("Gemini requests of all users share one limit; a timed-out try is repeated once", async (t) => {
+  const { geminiProvider } = await import("../src/invoice/gemini.js");
+  const saved = { ...process.env };
+  t.after(() => (process.env = saved));
+  for (const name of ["GOOGLE_GENAI_USE_VERTEXAI", "GEMINI_MAX_CONCURRENT"]) delete process.env[name];
+  const answer = () => Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "{}" }] } }] });
+  const ask = { system: "s", messages: [{ role: "user", content: "x" }] };
+  let active = 0;
+  let peak = 0;
+  let release;
+  const sixRunning = new Promise((resolve) => (release = resolve));
+  const fetchImpl = async () => {
+    peak = Math.max(peak, ++active);
+    if (active === 6) setImmediate(release); // anything over the limit would have started by then
+    await sixRunning;
+    active--;
+    return answer();
+  };
+  await Promise.all(Array.from({ length: 20 }, () => geminiProvider({ apiKey: "k", fetchImpl }).complete(ask)));
+  assert.equal(peak, 6);
+
+  let tries = 0;
+  const hangsOnce = (_, { signal }) => ((tries += 1) === 1 ? new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))) : Promise.resolve(answer()));
+  const keepAlive = setInterval(() => {}, 50); // AbortSignal.timeout alone does not keep the process running
+  t.after(() => clearInterval(keepAlive));
+  await geminiProvider({ apiKey: "k", fetchImpl: hangsOnce }).complete({ ...ask, timeoutMs: 20, retries: 1 });
+  assert.equal(tries, 2);
 });

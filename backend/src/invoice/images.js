@@ -71,16 +71,17 @@ async function imageFileToJpeg(buffer, type, rotate) {
   return toJpeg(canvasApi, image, image.width, image.height, rotate % 360);
 }
 
-// maxPages: the upload limit (a bank statement read passes its own).
-async function renderPdfPages(buffer, rotate, longSide = MAX_LONG_SIDE, maxPages = MAX_PDF_PAGES) {
+// maxPages: the upload limit. firstPagesOnly: a longer PDF gives its first maxPages pages (bank statements), not an error.
+// The returned array carries totalPages.
+async function renderPdfPages(buffer, rotate, longSide = MAX_LONG_SIDE, maxPages = MAX_PDF_PAGES, firstPagesOnly = false) {
   const canvasApi = await loadCanvas();
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const pdf = await pdfjs.getDocument({ data: new Uint8Array(buffer), verbosity: pdfjs.VerbosityLevel.ERRORS }).promise;
-  if (pdf.numPages > maxPages) {
+  if (pdf.numPages > maxPages && !firstPagesOnly) {
     throw invoiceError("INVOICE_TOO_MANY_PAGES", `This PDF has ${pdf.numPages} pages; an invoice upload can have at most ${maxPages}.`);
   }
   const pages = [];
-  for (let n = 1; n <= pdf.numPages; n++) {
+  for (let n = 1; n <= Math.min(pdf.numPages, maxPages); n++) {
     const page = await pdf.getPage(n);
     const base = page.getViewport({ scale: 1 });
     const viewport = page.getViewport({ scale: longSide / Math.max(base.width, base.height) });
@@ -88,7 +89,7 @@ async function renderPdfPages(buffer, rotate, longSide = MAX_LONG_SIDE, maxPages
     await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
     pages.push(await toJpeg(canvasApi, canvas, canvas.width, canvas.height, rotate, longSide));
   }
-  return pages;
+  return Object.assign(pages, { totalPages: pdf.numPages });
 }
 
 // Every page of a PDF is its own bill: -> one single-page PDF buffer per page, each read on its own (in
