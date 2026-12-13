@@ -91,7 +91,7 @@ function buildLinesFromWordBoxes(boxes, pageNumber) {
   }));
 }
 
-async function requestOcr({ fileBuffer, fileName, mimeType, ext }) {
+async function requestOcr({ fileBuffer, fileName, mimeType, ext, signal }) {
   const ocrApiKey = getOcrApiKey();
   if (!ocrApiKey) {
     const error = new Error("OCR API key is missing. Set OCR_SPACE_API_KEY.");
@@ -118,9 +118,10 @@ async function requestOcr({ fileBuffer, fileName, mimeType, ext }) {
       response = await fetch(OCR_ENDPOINT, {
         method: "POST",
         body: form,
+        signal,
       });
     } catch (error) {
-      if (attempt >= OCR_RETRY_DELAYS_MS.length) throw error;
+      if (signal?.aborted || attempt >= OCR_RETRY_DELAYS_MS.length) throw error;
     }
 
     if (response?.ok) break;
@@ -132,6 +133,7 @@ async function requestOcr({ fileBuffer, fileName, mimeType, ext }) {
     const retryAfterMs = Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : 0;
     const delayMs = Math.max(OCR_RETRY_DELAYS_MS[attempt], retryAfterMs);
     await new Promise((resolve) => setTimeout(resolve, delayMs));
+    signal?.throwIfAborted(); // the page was given up on meanwhile
   }
 
   if (!response?.ok) {
@@ -356,12 +358,13 @@ async function mapWithConcurrency(items, limit, worker) {
   return results;
 }
 
-const OCR_PAGE_CONCURRENCY = 3;
+// Read per call: server.js loads .env after the imports.
+const ocrConcurrency = () => Number(process.env.OCR_CONCURRENCY) || 4;
 // Caps a single page's OCR work (remote OCR.space call including its own retries, or the local
 // Tesseract fallback) so one slow/stuck page can't hold up -- or hang -- the whole file. A page
 // that blows this budget is skipped, not retried forever: the conversion continues with the rest
 // of the pages and reports which page(s) it had to drop and why.
-const PAGE_OCR_TIMEOUT_MS = 90000;
+const PAGE_OCR_TIMEOUT_MS = 45000;
 
 function withTimeout(promise, ms, timeoutMessage) {
   let timer;
@@ -535,7 +538,7 @@ async function sweepStaleCheckpoints() {
 // in a fixed pool (one slot per core) while the main thread renders the next page. Each finished
 // page is checkpointed under a hash of the file, so a crashed/restarted job resumes; the
 // checkpoints are deleted once extraction finishes or fails.
-async function extractPdfLocally(filePath, { password, onProgress } = {}) {
+async function extractPdfLocally(filePath, { password, onProgress, deadline = Infinity } = {}) {
   const logs = [];
   const start = Date.now();
   const { canvasApi, pdfjs } = await loadCanvasAndPdfjs();
@@ -573,6 +576,10 @@ async function extractPdfLocally(filePath, { password, onProgress } = {}) {
     const scale = LOCAL_OCR_TARGET_DPI / PDF_POINTS_PER_INCH;
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+      if (Date.now() >= deadline) {
+        skippedPages.push({ pageNumber, reason: "OCR time budget used up" });
+        continue;
+      }
       const checkpointPath = path.join(checkpointDir, `page-${pageNumber}.json`);
       const saved = await fs.readFile(checkpointPath, "utf8").then(JSON.parse, () => null);
       if (saved) {
@@ -621,7 +628,7 @@ async function extractPdfLocally(filePath, { password, onProgress } = {}) {
     }
     await Promise.all(inFlight);
 
-    const resultPages = pages.map((entry) => ({ ...entry, lines: buildLinesFromWordBoxes(entry.words, entry.pageNumber) }));
+    const resultPages = pages.filter(Boolean).map((entry) => ({ ...entry, lines: buildLinesFromWordBoxes(entry.words, entry.pageNumber) }));
     const lines = resultPages.flatMap((entry) => entry.lines);
     logs.push({
       level: "info",
@@ -652,12 +659,16 @@ async function extractPdfLocally(filePath, { password, onProgress } = {}) {
   }
 }
 
-// ocrFailFast: the caller has a better reader (Gemini) than local Tesseract, so an OCR.space failure is thrown to it.
+// budgetMs: OCR stops after this long. Pages it did not read (out of time, or failed) are listed in skippedPages for
+// Gemini; the pages already read are kept. 0 = no limit (nothing else could read the rest).
+// localFallback: false leaves a page OCR.space fails on to Gemini instead of the much slower local Tesseract.
 function ocrServiceError(error) {
   return Object.assign(new Error(`The OCR service failed: ${error?.message || error}`), { code: "OCR_SERVICE_FAILED" });
 }
 
-async function extractScannedFile(filePath, password, { onProgress, ocrFailFast = false } = {}) {
+async function extractScannedFile(filePath, password, { onProgress, budgetMs = 0, localFallback = true } = {}) {
+  const deadline = budgetMs ? Date.now() + budgetMs : Infinity;
+  const pageMs = () => Math.max(1, Math.min(PAGE_OCR_TIMEOUT_MS, deadline - Date.now()));
   const cachePath = filePath + ".ocr.json";
   try {
     const cached = await fs.readFile(cachePath, "utf8");
@@ -694,8 +705,9 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
   }
 
   if (ext === ".pdf" && (pageCount > REMOTE_OCR_MAX_PAGES || !getOcrApiKey())) {
-    const result = await extractPdfLocally(filePath, { password, onProgress });
-    await fs.writeFile(cachePath, JSON.stringify(result), "utf8").catch(() => {});
+    const result = await extractPdfLocally(filePath, { password, onProgress, deadline });
+    if (result.skippedPages.length === result.pageCount) throw ocrServiceError(result.skippedPages[0].reason);
+    if (!result.skippedPages.length) await fs.writeFile(cachePath, JSON.stringify(result), "utf8").catch(() => {});
     return result;
   }
 
@@ -711,7 +723,12 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
     const pageFiles = await splitPdfPages(fileBuffer, fileName);
     let finished = 0;
     onProgress?.({ page: 0, totalPages: pageFiles.length });
-    const perPageResults = await mapWithConcurrency(pageFiles, OCR_PAGE_CONCURRENCY, async (pageFile) => {
+    const perPageResults = await mapWithConcurrency(pageFiles, ocrConcurrency(), async (pageFile) => {
+      const leaveToGemini = (reason) => {
+        skippedPages.push({ pageNumber: pageFile.pageNumber, reason });
+        return [];
+      };
+      if (Date.now() >= deadline) return leaveToGemini("OCR time budget used up");
       const pageStart = Date.now();
       let pageResults;
       let pathTaken = "remote-ocr";
@@ -737,12 +754,13 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
             fileName: uploadFileName,
             mimeType: uploadMimeType,
             ext: uploadExt,
+            signal: AbortSignal.timeout(pageMs()),
           }),
-          PAGE_OCR_TIMEOUT_MS,
-          `Remote OCR timed out for page ${pageFile.pageNumber} after ${PAGE_OCR_TIMEOUT_MS / 1000}s`,
+          pageMs(),
+          `Remote OCR timed out for page ${pageFile.pageNumber}`,
         );
       } catch (error) {
-        if (ocrFailFast) throw ocrServiceError(error);
+        if (!localFallback || Date.now() >= deadline) return leaveToGemini(error?.message || String(error));
         console.warn(
           "OCR.Space failed for page",
           pageFile.pageNumber,
@@ -753,8 +771,8 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
         try {
           pageResults = await withTimeout(
             runLocalPdfOcr(pageFile.fileBuffer, logs),
-            PAGE_OCR_TIMEOUT_MS,
-            `Local OCR timed out for page ${pageFile.pageNumber} after ${PAGE_OCR_TIMEOUT_MS / 1000}s`,
+            pageMs(),
+            `Local OCR timed out for page ${pageFile.pageNumber}`,
           );
         } catch (localError) {
           pathTaken = "skipped";
@@ -781,6 +799,7 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
       return pageResults.map((result) => ({ ...result, Page: pageFile.pageNumber }));
     });
     parsedResults = perPageResults.flat();
+    if (skippedPages.length === pageFiles.length) throw ocrServiceError(skippedPages[0].reason);
   } else {
     try {
       parsedResults.push(
@@ -789,12 +808,14 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
           fileName,
           mimeType,
           ext,
+          ...(budgetMs ? { signal: AbortSignal.timeout(pageMs()) } : {}),
         })),
       );
     } catch (error) {
-      if (ocrFailFast) throw ocrServiceError(error);
+      if (!localFallback || Date.now() >= deadline) throw ocrServiceError(error);
       console.warn("OCR.Space failed for file", fileName, "- falling back to local OCR:", error?.message || error);
-      parsedResults.push(...(await runLocalPdfOcr(fileBuffer, logs)));
+      const local = runLocalPdfOcr(fileBuffer, logs);
+      parsedResults.push(...(await (budgetMs ? withTimeout(local, pageMs(), "Local OCR timed out") : local)));
     }
   }
 
@@ -829,7 +850,7 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
   });
 
   const result = {
-    pageCount: pages.length,
+    pageCount: skippedPages.length ? pageCount : pages.length,
     pages,
     lines,
     text: lines.map((line) => line.text).join("\n"),
@@ -838,6 +859,7 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
     logs,
   };
 
+  if (skippedPages.length) return result; // incomplete: never cached
   try {
     await fs.writeFile(cachePath, JSON.stringify(result, null, 2), "utf8");
     console.log("Saved OCR results to cache file:", cachePath);
@@ -848,4 +870,4 @@ async function extractScannedFile(filePath, password, { onProgress, ocrFailFast 
   return result;
 }
 
-export { createTesseractJsPool, extractScannedFile, extractPdfLocally, parseTesseractTsv, splitPdfPages, requestOcr, buildLinesFromParsedResult };
+export { createTesseractJsPool, mapWithConcurrency, extractScannedFile, extractPdfLocally, parseTesseractTsv, splitPdfPages, requestOcr, buildLinesFromParsedResult };

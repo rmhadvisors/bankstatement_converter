@@ -7,14 +7,16 @@ import { readFile } from "node:fs/promises";
 import { claudeProvider } from "../invoice/extract.js";
 import { estimateCostInr, geminiConfigured, geminiProvider, usageLine, vertexConfig } from "../invoice/gemini.js";
 import { imageFileToJpeg, renderPdfPages, sniffType } from "../invoice/images.js";
+import { mapWithConcurrency } from "./ocrExtractor.js";
 import { roundMoney } from "./parsers/common.js";
 import { buildValidationReport, reviewStatus } from "./validation.js";
 
 // A partial read (the code gave up on some pages) goes one page per call: with several hard photos at once the model sometimes returned only the first row.
-const PAGES_PER_CALL = 4;
+const PAGES_PER_CALL = 3;
 const PARTIAL_PAGES_PER_CALL = 1;
 const PAGE_LONG_SIDE = 3000;
-const AI_TIMEOUT_MS = 300_000; // one call: up to PAGES_PER_CALL dense pages, including its retries
+const AI_TIMEOUT_MS = 120_000; // one call; a call that times out is tried once more
+const aiConcurrency = () => Number(process.env.BANK_AI_CONCURRENCY) || 4; // per call: .env loads after the imports
 const TOLERANCE = 0.05;
 
 const aiFallbackEnabled = (env = process.env) =>
@@ -36,6 +38,7 @@ const READ_SCHEMA = {
   properties: {
     bank: str, accountName: str, accountNumber: str, ifsc: str, period: str,
     openingBalance: num,
+    creditCardStatement: { type: "boolean", nullable: true },
     printed: { type: "object", nullable: true, properties: { openingBalance: num, closingBalance: num, withdrawal: num, deposit: num } },
     pages: {
       type: "array",
@@ -67,6 +70,7 @@ const SYSTEM = `You transcribe bank statement page images into JSON. Copy every 
 - withdrawal and deposit: decide by the column the amount is printed in (or the Dr/Cr marker), never by how the balance moved. Plain positive numbers.
 - balance: the running balance after the row. A balance printed Dr (overdrawn) is negative; Cr or unmarked is positive.
 - pageTotals: the totals printed at the end of a page ("Page Total"), else null. printed: the statement's own opening balance, closing balance and grand total of withdrawals and deposits, only where printed, else null.
+- creditCardStatement: true only for a credit card bill (minimum amount due, payment due date, credit limit), never for a bank account statement.
 - Report every row on every page; never merge or skip rows.`;
 
 // A phone photo uploaded as JPG/PNG/WEBP/HEIC is one page; only a PDF is rendered page by page.
@@ -86,7 +90,11 @@ async function readPages(provider, images, pageNumbers, usages) {
     content.push({ type: "text", text: `Page ${pageNumbers[index]}:` });
     content.push({ type: "image", source: { type: "base64", media_type: image.mediaType, data: Buffer.from(image.data).toString("base64") } });
   });
-  const { text, usage } = await provider.complete({ system: provider.name.startsWith("claude") ? `${SYSTEM} Return ONLY one JSON object with this JSON schema, no prose, no code fences: ${JSON.stringify(READ_SCHEMA)}` : SYSTEM, messages: [{ role: "user", content }], responseSchema: READ_SCHEMA, timeoutMs: AI_TIMEOUT_MS, thinking: process.env.BANK_AI_THINKING === "off" ? undefined : process.env.BANK_AI_THINKING || "low" }); // transcription needs no deep reasoning, and thinking tokens are the bulk of the bill
+  const ask = () => provider.complete({ system: provider.name.startsWith("claude") ? `${SYSTEM} Return ONLY one JSON object with this JSON schema, no prose, no code fences: ${JSON.stringify(READ_SCHEMA)}` : SYSTEM, messages: [{ role: "user", content }], responseSchema: READ_SCHEMA, timeoutMs: AI_TIMEOUT_MS, retries: 1, thinking: process.env.BANK_AI_THINKING === "off" ? undefined : process.env.BANK_AI_THINKING || "low" }); // transcription needs no deep reasoning, and thinking tokens are the bulk of the bill
+  const { text, usage } = await ask().catch((error) => {
+    if (error?.code !== "INVOICE_LLM_TIMEOUT") throw error;
+    return ask();
+  });
   usages.push(usage);
   let reply;
   try {
@@ -225,8 +233,9 @@ async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map
     let finished = 0;
     const report = () => onProgress?.({ stage: "ai", page: finished, totalPages: pageNumbers.length });
     report();
-    await Promise.all(chunk(pageNumbers, onlyPages ? PARTIAL_PAGES_PER_CALL : PAGES_PER_CALL).map(async (group) => {
+    await mapWithConcurrency(chunk(pageNumbers, onlyPages ? PARTIAL_PAGES_PER_CALL : PAGES_PER_CALL), aiConcurrency(), async (group) => {
       const { reply, pages } = await readPages(reader, group.map((page) => images[page - 1]), group, usages);
+      if (reply.creditCardStatement) throw aiError("CREDIT_CARD_STATEMENT", "This looks like a credit card statement. Use the Credit Card converter instead.");
       for (const key of ["bank", "accountName", "accountNumber", "ifsc", "period", "openingBalance"]) if (meta[key] == null && reply[key] != null) meta[key] = reply[key];
       meta.printed = { ...meta.printed, ...Object.fromEntries(Object.entries(reply.printed || {}).filter(([, value]) => value !== null && value !== undefined)) };
       for (const page of pages) pageResults.set(page.page, { rows: page.rows || [], pageTotals: page.pageTotals || null });
@@ -234,7 +243,7 @@ async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map
       for (const page of group) if (!pages.some((p) => p.page === page)) pageResults.set(page, { rows: [], pageTotals: null, missing: true });
       finished += group.length;
       report();
-    }));
+    });
   };
 
   let outcome;

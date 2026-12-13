@@ -7,7 +7,8 @@ import test from "node:test";
 import ExcelJS from "exceljs";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 
-import { convertPdfToExcelBuffer } from "../src/parsers/converter.js";
+import { convertPdfToExcelBuffer, keptPages, pagesForAi } from "../src/parsers/converter.js";
+import { extractScannedFile } from "../src/parsers/ocrExtractor.js";
 import { readStatementWithAi } from "../src/parsers/bankAiFallback.js";
 
 // Saved Gemini answers (fixtures/ai/*.json): no network, no key. A 2-page demo statement, opening 1,000.00.
@@ -138,8 +139,8 @@ test("escalate model re-reads only the failing pages", async () => {
   assert.equal(statement.review.status, "ok");
 });
 
-// OCR.space down or over its limit: Gemini reads the document at once; local Tesseract only runs if Gemini fails too.
-test("OCR service failure goes straight to Gemini, local OCR only if Gemini fails as well", async (t) => {
+// No text layer: Gemini reads the page images at once, without OCR; OCR only runs if Gemini fails.
+test("a scan goes straight to Gemini, OCR only if Gemini fails", async (t) => {
   const { createCanvas } = await import("@napi-rs/canvas");
   const { imagesToPdf } = await import("../src/invoice/images.js");
   const path = join(mkdtempSync(join(tmpdir(), "ocr-down-")), "scan.pdf");
@@ -147,7 +148,7 @@ test("OCR service failure goes straight to Gemini, local OCR only if Gemini fail
   const key = process.env.OCR_SPACE_API_KEY;
   process.env.OCR_SPACE_API_KEY = "test";
   t.after(() => (key === undefined ? delete process.env.OCR_SPACE_API_KEY : (process.env.OCR_SPACE_API_KEY = key)));
-  t.mock.method(globalThis, "fetch", async () => new Response("", { status: 403 }));
+  const ocr = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 403 }));
   const warnings = [];
   t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
   const usedLocalOcr = () => warnings.some((line) => line.includes("falling back to local OCR"));
@@ -157,9 +158,41 @@ test("OCR service failure goes straight to Gemini, local OCR only if Gemini fail
   assert.deepEqual(progress, [{ stage: "ai" }, { stage: "ai", page: 0, totalPages: 2 }, { stage: "ai", page: 2, totalPages: 2 }]); // the loading bar
   assert.equal(statement.review.status, "ok");
   assert.equal(statement.aiAssisted.calls, 1);
-  assert.equal(usedLocalOcr(), false);
+  assert.equal(ocr.mock.callCount(), 0, "OCR was called for a file Gemini reads");
 
   const broken = { name: "fake", complete: async () => { throw new Error("Gemini is down"); } };
   await convertPdfToExcelBuffer(path, { scanned: true, ai: { enabled: true, provider: broken, render } }).catch((error) => assert.notEqual(error.code, "OCR_SERVICE_FAILED"));
   assert.equal(usedLocalOcr(), true);
+});
+
+test("OCR time budget: pages already read are kept, the rest are listed for Gemini", async (t) => {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < 6; i++) doc.addPage();
+  const path = join(mkdtempSync(join(tmpdir(), "ocr-budget-")), "scan.pdf");
+  writeFileSync(path, await doc.save());
+  const key = process.env.OCR_SPACE_API_KEY;
+  process.env.OCR_SPACE_API_KEY = "test";
+  t.after(() => (key === undefined ? delete process.env.OCR_SPACE_API_KEY : (process.env.OCR_SPACE_API_KEY = key)));
+  let calls = 0;
+  // Two pages answer, every later request hangs until it is aborted.
+  t.mock.method(globalThis, "fetch", (_, { signal }) => (calls += 1) <= 2
+    ? Promise.resolve(Response.json({ ParsedResults: [{ ParsedText: "01-05-2025 ROW 10.00 110.00" }] }))
+    : new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))));
+  const from = Date.now();
+  const result = await extractScannedFile(path, "", { budgetMs: 1500, localFallback: false });
+  assert.ok(Date.now() - from < 5000);
+  assert.equal(result.pageCount, 6);
+  assert.deepEqual(result.pages.map((page) => page.pageNumber), [1, 2]);
+  assert.deepEqual(result.skippedPages.map((page) => page.pageNumber).sort(), [3, 4, 5, 6]);
+});
+
+test("kept OCR pages: only pages whose rows are placed and unchanged; Gemini gets all the others", () => {
+  const row = (balance, extra) => ({ date: new Date("2025-05-01T00:00:00Z"), particulars: "x", withdrawal: 10, deposit: null, balance, ...extra });
+  const transactions = [row(1100), row(1090), row(1080, { balanceCorrection: "printed debit 1.00 changed" })];
+  const lines = [{ pageNumber: 1, text: "a 1,100.00" }, { pageNumber: 1, text: "b 1,090.00" }, { pageNumber: 3, text: "c 1,080.00" }];
+  const kept = keptPages({ transactions }, lines);
+  assert.deepEqual([...kept.keys()], [1]);
+  const { pages, known } = pagesForAi({ unreadPages: [2, 4], keptPages: kept, pageCount: 4 });
+  assert.deepEqual(pages, [2, 3, 4]);
+  assert.equal(known.get(1).length, 2);
 });

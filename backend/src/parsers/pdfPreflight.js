@@ -128,6 +128,7 @@ async function runPdfContentPreflight(filePath, password, logs = []) {
     totalChars += chars;
     if (hasImage) imagesFound += 1;
     if (chars > 0 || hasImage) pagesWithContent += 1;
+    if (pagesWithContent > pageCount * (1 - EMPTY_PAGE_RATIO_THRESHOLD)) break; // can no longer count as empty
   }
 
   const emptyCount = scanned - pagesWithContent;
