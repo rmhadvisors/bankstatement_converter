@@ -14,6 +14,7 @@ import { buildValidationReport, reviewStatus } from "./validation.js";
 const PAGES_PER_CALL = 4;
 const PARTIAL_PAGES_PER_CALL = 1;
 const PAGE_LONG_SIDE = 3000;
+const AI_TIMEOUT_MS = 300_000; // one call: up to PAGES_PER_CALL dense pages, including its retries
 const TOLERANCE = 0.05;
 
 const aiFallbackEnabled = (env = process.env) =>
@@ -85,7 +86,7 @@ async function readPages(provider, images, pageNumbers, usages) {
     content.push({ type: "text", text: `Page ${pageNumbers[index]}:` });
     content.push({ type: "image", source: { type: "base64", media_type: image.mediaType, data: Buffer.from(image.data).toString("base64") } });
   });
-  const { text, usage } = await provider.complete({ system: provider.name.startsWith("claude") ? `${SYSTEM} Return ONLY one JSON object with this JSON schema, no prose, no code fences: ${JSON.stringify(READ_SCHEMA)}` : SYSTEM, messages: [{ role: "user", content }], responseSchema: READ_SCHEMA, thinking: process.env.BANK_AI_THINKING === "off" ? undefined : process.env.BANK_AI_THINKING || "low" }); // transcription needs no deep reasoning, and thinking tokens are the bulk of the bill
+  const { text, usage } = await provider.complete({ system: provider.name.startsWith("claude") ? `${SYSTEM} Return ONLY one JSON object with this JSON schema, no prose, no code fences: ${JSON.stringify(READ_SCHEMA)}` : SYSTEM, messages: [{ role: "user", content }], responseSchema: READ_SCHEMA, timeoutMs: AI_TIMEOUT_MS, thinking: process.env.BANK_AI_THINKING === "off" ? undefined : process.env.BANK_AI_THINKING || "low" }); // transcription needs no deep reasoning, and thinking tokens are the bulk of the bill
   usages.push(usage);
   let reply;
   try {
@@ -211,7 +212,8 @@ function chunk(list, size) {
 // -> an Excel-ready statement ({ ..., aiAssisted, review }) or null when the AI read nothing usable.
 // provider / render are injectable so tests run on saved answers with no network.
 // pages: read only these page numbers; known: Map(page -> rows already read by code, in this module's row format).
-async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map(), provider = bankReaders().provider, escalate = bankReaders().escalate, render = renderStatementPages, maxPages = aiMaxPages(), logs = [] } = {}) {
+async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map(), provider = bankReaders().provider, escalate = bankReaders().escalate, render = renderStatementPages, maxPages = aiMaxPages(), logs = [], onProgress } = {}) {
+  onProgress?.({ stage: "ai" }); // the pages are being drawn: no count yet
   const images = await render(await readFile(filePath), 0, PAGE_LONG_SIDE, maxPages);
   const usages = [];
   const pageResults = new Map();
@@ -220,6 +222,9 @@ async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map
   for (const [page, rows] of known) pageResults.set(page, { rows, pageTotals: null });
 
   const read = async (pageNumbers, reader = provider) => {
+    let finished = 0;
+    const report = () => onProgress?.({ stage: "ai", page: finished, totalPages: pageNumbers.length });
+    report();
     await Promise.all(chunk(pageNumbers, onlyPages ? PARTIAL_PAGES_PER_CALL : PAGES_PER_CALL).map(async (group) => {
       const { reply, pages } = await readPages(reader, group.map((page) => images[page - 1]), group, usages);
       for (const key of ["bank", "accountName", "accountNumber", "ifsc", "period", "openingBalance"]) if (meta[key] == null && reply[key] != null) meta[key] = reply[key];
@@ -227,6 +232,8 @@ async function readStatementWithAi(filePath, { pages: onlyPages, known = new Map
       for (const page of pages) pageResults.set(page.page, { rows: page.rows || [], pageTotals: page.pageTotals || null });
       // A page the model skipped is a failing page (re-read once), never silently dropped.
       for (const page of group) if (!pages.some((p) => p.page === page)) pageResults.set(page, { rows: [], pageTotals: null, missing: true });
+      finished += group.length;
+      report();
     }));
   };
 

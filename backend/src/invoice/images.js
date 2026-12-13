@@ -31,10 +31,11 @@ function sniffType(buffer) {
 
 async function loadCanvas() {
   const canvasApi = await import("@napi-rs/canvas");
-  // pdf.js rendering under Node expects these browser globals (same setup as ocrExtractor).
-  globalThis.Path2D ??= canvasApi.Path2D;
-  globalThis.DOMMatrix ??= canvasApi.DOMMatrix;
-  globalThis.ImageData ??= canvasApi.ImageData;
+  // pdf.js rendering under Node expects these browser globals (same setup as ocrExtractor). Assigned, not ??=:
+  // pdfjs-dist sets them from its own older @napi-rs/canvas, whose Path2D our canvas rejects ("InvalidArg").
+  globalThis.Path2D = canvasApi.Path2D;
+  globalThis.DOMMatrix = canvasApi.DOMMatrix;
+  globalThis.ImageData = canvasApi.ImageData;
   return canvasApi;
 }
 

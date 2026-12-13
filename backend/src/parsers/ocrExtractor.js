@@ -301,7 +301,7 @@ async function runLocalPdfOcr(fileBuffer, logs = []) {
     context.putImageData(preprocessImageData(imageData), 0, 0);
 
     const png = await canvas.encode("png");
-    const result = await Tesseract.recognize(png, "eng", { cachePath });
+    const result = await Tesseract.recognize(png, "eng", tesseractOptions(cachePath));
     text += `${result.data.text || ""}\n`;
     logs.push({
       level: "info",
@@ -343,7 +343,12 @@ async function mapWithConcurrency(items, limit, worker) {
     while (nextIndex < items.length) {
       const index = nextIndex;
       nextIndex += 1;
-      results[index] = await worker(items[index], index);
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        nextIndex = items.length; // the whole run has failed: start no more items
+        throw error;
+      }
     }
   }
 
@@ -356,7 +361,7 @@ const OCR_PAGE_CONCURRENCY = 3;
 // Tesseract fallback) so one slow/stuck page can't hold up -- or hang -- the whole file. A page
 // that blows this budget is skipped, not retried forever: the conversion continues with the rest
 // of the pages and reports which page(s) it had to drop and why.
-const PAGE_OCR_TIMEOUT_MS = 45000;
+const PAGE_OCR_TIMEOUT_MS = 90000;
 
 function withTimeout(promise, ms, timeoutMessage) {
   let timer;
@@ -382,6 +387,10 @@ const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // page is treated as image/vector-only (e.g. a "Digitally signed by DS HDFC Bank Ltd" stamp is the
 // only real text over vector-drawn glyphs).
 const MIN_TEXT_LAYER_CHARS = 100;
+
+// Without an errorHandler tesseract.js also throws a failed job's error inside its worker's message event, where no
+// try/catch reaches it: one unreadable page then kills the whole server. The job's promise still rejects as usual.
+const tesseractOptions = (cachePath) => ({ cachePath, errorHandler: () => {} });
 
 let tesseractBinaryPromise;
 function findTesseractBinary() {
@@ -435,7 +444,7 @@ async function createTesseractJsPool(size) {
   const Tesseract = await import("tesseract.js").then((module) => module.default || module);
   const cachePath = path.join(os.tmpdir(), "statement-savior-tesseract");
   await fs.mkdir(cachePath, { recursive: true });
-  const workers = await Promise.all(Array.from({ length: size }, () => Tesseract.createWorker("eng", 1, { cachePath })));
+  const workers = await Promise.all(Array.from({ length: size }, () => Tesseract.createWorker("eng", 1, tesseractOptions(cachePath))));
   await Promise.all(workers.map((worker) => worker.setParameters({ tessedit_pageseg_mode: "6" })));
   const idle = [...workers];
   return {
@@ -643,7 +652,12 @@ async function extractPdfLocally(filePath, { password, onProgress } = {}) {
   }
 }
 
-async function extractScannedFile(filePath, password, { onProgress } = {}) {
+// ocrFailFast: the caller has a better reader (Gemini) than local Tesseract, so an OCR.space failure is thrown to it.
+function ocrServiceError(error) {
+  return Object.assign(new Error(`The OCR service failed: ${error?.message || error}`), { code: "OCR_SERVICE_FAILED" });
+}
+
+async function extractScannedFile(filePath, password, { onProgress, ocrFailFast = false } = {}) {
   const cachePath = filePath + ".ocr.json";
   try {
     const cached = await fs.readFile(cachePath, "utf8");
@@ -695,6 +709,8 @@ async function extractScannedFile(filePath, password, { onProgress } = {}) {
 
   if (shouldSplitPdf) {
     const pageFiles = await splitPdfPages(fileBuffer, fileName);
+    let finished = 0;
+    onProgress?.({ page: 0, totalPages: pageFiles.length });
     const perPageResults = await mapWithConcurrency(pageFiles, OCR_PAGE_CONCURRENCY, async (pageFile) => {
       const pageStart = Date.now();
       let pageResults;
@@ -726,6 +742,7 @@ async function extractScannedFile(filePath, password, { onProgress } = {}) {
           `Remote OCR timed out for page ${pageFile.pageNumber} after ${PAGE_OCR_TIMEOUT_MS / 1000}s`,
         );
       } catch (error) {
+        if (ocrFailFast) throw ocrServiceError(error);
         console.warn(
           "OCR.Space failed for page",
           pageFile.pageNumber,
@@ -760,6 +777,7 @@ async function extractScannedFile(filePath, password, { onProgress } = {}) {
         pagesProcessed: 1,
         durationMs: Date.now() - pageStart,
       });
+      onProgress?.({ page: (finished += 1), totalPages: pageFiles.length });
       return pageResults.map((result) => ({ ...result, Page: pageFile.pageNumber }));
     });
     parsedResults = perPageResults.flat();
@@ -774,6 +792,7 @@ async function extractScannedFile(filePath, password, { onProgress } = {}) {
         })),
       );
     } catch (error) {
+      if (ocrFailFast) throw ocrServiceError(error);
       console.warn("OCR.Space failed for file", fileName, "- falling back to local OCR:", error?.message || error);
       parsedResults.push(...(await runLocalPdfOcr(fileBuffer, logs)));
     }
@@ -829,4 +848,4 @@ async function extractScannedFile(filePath, password, { onProgress } = {}) {
   return result;
 }
 
-export { extractScannedFile, extractPdfLocally, parseTesseractTsv, splitPdfPages, requestOcr, buildLinesFromParsedResult };
+export { createTesseractJsPool, extractScannedFile, extractPdfLocally, parseTesseractTsv, splitPdfPages, requestOcr, buildLinesFromParsedResult };

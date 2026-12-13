@@ -89,7 +89,8 @@ const POLL_INTERVAL_MS = 3000;
 // (network blip, backend restart) give up.
 const MAX_POLL_FAILURES = 10;
 
-export type ConversionProgress = { status: string; page?: number; totalPages?: number };
+// stage "ai": Gemini is reading the pages; otherwise the normal read / OCR.
+export type ConversionProgress = { status: string; stage?: "ai"; page?: number; totalPages?: number };
 
 // Conversion (OCR especially, on a large scanned PDF) can take minutes -- far longer than any
 // reverse proxy will hold a single request open. The backend runs it as a background job: this

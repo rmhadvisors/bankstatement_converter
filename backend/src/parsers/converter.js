@@ -169,7 +169,7 @@ async function convertPdfToStatement(filePath, options = {}) {
   let extraction = textLayer && hasGoodTextLayer(textLayer)
     ? textLayer
     : options.scanned
-      ? await extractScannedFile(filePath, options.password, { onProgress: options.onProgress })
+      ? await extractScannedFile(filePath, options.password, { onProgress: options.onProgress, ocrFailFast: options.ocrFailFast })
       : await extractPdf(filePath, options.password);
   logs.push(...(extraction.logs || []));
   logs.push({
@@ -200,7 +200,7 @@ async function convertPdfToStatement(filePath, options = {}) {
         : "No embedded text was found; retrying with OCR.",
       pagesProcessed: extraction.pageCount || 0,
     });
-    extraction = await extractScannedFile(filePath, options.password, { onProgress: options.onProgress });
+    extraction = await extractScannedFile(filePath, options.password, { onProgress: options.onProgress, ocrFailFast: options.ocrFailFast });
     logs.push(...(extraction.logs || []));
     logs.push({
       level: "info",
@@ -252,7 +252,7 @@ async function convertPdfToStatement(filePath, options = {}) {
       durationMs: 0,
     });
 
-    extraction = await extractScannedFile(filePath, options.password, { onProgress: options.onProgress });
+    extraction = await extractScannedFile(filePath, options.password, { onProgress: options.onProgress, ocrFailFast: options.ocrFailFast });
     logs.push(...(extraction.logs || []));
     logs.push({
       level: "info",
@@ -339,16 +339,22 @@ function onlyTextMissing(statement) {
 
 // BANK_AI_FALLBACK: when the normal read fails, finds no rows or ends needs_review (never when it is ok), Gemini
 // reads the pages. Its result replaces the normal one only if it reconciles, or if there was no normal result.
+// When the OCR service fails, Gemini reads the document straight away; local Tesseract runs only if Gemini fails too.
 // options.ai ({ enabled, provider, render }) is for tests.
 async function convertStatement(filePath, options = {}) {
   let statement = null;
   let failure = null;
+  const ai = options.ai || {};
+  const ocrFailFast = !options.password && (ai.enabled ?? aiFallbackEnabled());
+  let reading = true; // OCR pages still in flight after a failure must not report over the AI reader's progress
   try {
-    statement = await convertPdfToStatement(filePath, options);
+    statement = await convertPdfToStatement(filePath, { ...options, ocrFailFast, onProgress: (progress) => reading && options.onProgress?.(progress) });
   } catch (error) {
     failure = error;
+    if (error.code === "OCR_SERVICE_FAILED") console.warn(`[bank-ai-fallback] ${error.message}; Gemini reads the document.`);
+  } finally {
+    reading = false;
   }
-  const ai = options.ai || {};
   let aiNote = null; // why the AI reader did not help: shown on the Review sheet instead of failing silently
   const textOnly = !failure && onlyTextMissing(statement);
   if (textOnly) {
@@ -370,7 +376,7 @@ async function convertStatement(filePath, options = {}) {
           known.get(row.sourcePage).push({ date: row.date ? row.date.toISOString().slice(0, 10) : "", description: row.particulars, chequeNo: row.chequeNo, withdrawal: row.withdrawal, deposit: row.deposit, balance: row.balance });
         }
       }
-      const read = await readStatementWithAi(filePath, { provider: ai.provider, escalate: ai.escalate, render: ai.render, ...(partial ? { pages: partial, known } : {}) });
+      const read = await readStatementWithAi(filePath, { provider: ai.provider, escalate: ai.escalate, render: ai.render, onProgress: options.onProgress, ...(partial ? { pages: partial, known } : {}) });
       // Not ok is still taken when it is flagged for fewer reasons than the normal read: the AI call is already paid for.
       if (read && (failure || read.review.status === "ok" || read.review.reasons.length < (statement.review?.reasons?.length ?? Infinity))) return read;
     } catch (error) {
@@ -378,8 +384,9 @@ async function convertStatement(filePath, options = {}) {
       aiNote = `The AI reader was tried but failed (${error?.code || "error"}: ${String(error?.message || "").slice(0, 120)}), so this is the plain OCR result.`;
     }
   }
-  if (failure) throw failure;
-  if (aiNote && statement.review?.reasons) statement.review.reasons.push(aiNote);
+  if (failure?.code === "OCR_SERVICE_FAILED") statement = await convertPdfToStatement(filePath, options);
+  else if (failure) throw failure;
+  if (aiNote && statement.review?.status !== "ok" && statement.review?.reasons) statement.review.reasons.push(aiNote);
   return statement;
 }
 

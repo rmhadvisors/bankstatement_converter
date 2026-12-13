@@ -130,8 +130,8 @@ function geminiProvider({ apiKey = process.env.GEMINI_API_KEY, model = process.e
     // signal: the per-file deadline from extract.js (covers retries); else one call's timeout.
     // responseSchema: another document type's Gemini schema (fuelRegister.js); default is the invoice one.
     // thinking: "low" etc. caps the model's reasoning (billed as output); dropped for good if the model rejects it.
-    async complete({ system, messages, signal = AbortSignal.timeout(TIMEOUT_MS), responseSchema = GEMINI_SCHEMA, thinking }) {
-      const timedOut = () => geminiError("INVOICE_LLM_TIMEOUT", `Gemini did not finish within ${Math.round(TIMEOUT_MS / 1000)} s.`);
+    async complete({ system, messages, timeoutMs = TIMEOUT_MS, signal = AbortSignal.timeout(timeoutMs), responseSchema = GEMINI_SCHEMA, thinking }) {
+      const timedOut = () => geminiError("INVOICE_LLM_TIMEOUT", `Gemini did not finish within ${Math.round(timeoutMs / 1000)} s.`);
       let thinkingLevel = thinking;
       const makeBody = () => JSON.stringify({
         systemInstruction: { parts: [{ text: responseSchema === GEMINI_SCHEMA ? system + CONFIDENCE_NOTE : system }] },

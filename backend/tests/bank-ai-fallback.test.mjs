@@ -137,3 +137,29 @@ test("escalate model re-reads only the failing pages", async () => {
   assert.equal(escalate.calls, 1);
   assert.equal(statement.review.status, "ok");
 });
+
+// OCR.space down or over its limit: Gemini reads the document at once; local Tesseract only runs if Gemini fails too.
+test("OCR service failure goes straight to Gemini, local OCR only if Gemini fails as well", async (t) => {
+  const { createCanvas } = await import("@napi-rs/canvas");
+  const { imagesToPdf } = await import("../src/invoice/images.js");
+  const path = join(mkdtempSync(join(tmpdir(), "ocr-down-")), "scan.pdf");
+  writeFileSync(path, await imagesToPdf([await createCanvas(600, 800).encode("jpeg")]));
+  const key = process.env.OCR_SPACE_API_KEY;
+  process.env.OCR_SPACE_API_KEY = "test";
+  t.after(() => (key === undefined ? delete process.env.OCR_SPACE_API_KEY : (process.env.OCR_SPACE_API_KEY = key)));
+  t.mock.method(globalThis, "fetch", async () => new Response("", { status: 403 }));
+  const warnings = [];
+  t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
+  const usedLocalOcr = () => warnings.some((line) => line.includes("falling back to local OCR"));
+
+  const progress = [];
+  const { statement } = await convertPdfToExcelBuffer(path, { scanned: true, onProgress: (p) => progress.push(p), ai: { enabled: true, provider: fakeProvider(saved("read-ok.json")), render } });
+  assert.deepEqual(progress, [{ stage: "ai" }, { stage: "ai", page: 0, totalPages: 2 }, { stage: "ai", page: 2, totalPages: 2 }]); // the loading bar
+  assert.equal(statement.review.status, "ok");
+  assert.equal(statement.aiAssisted.calls, 1);
+  assert.equal(usedLocalOcr(), false);
+
+  const broken = { name: "fake", complete: async () => { throw new Error("Gemini is down"); } };
+  await convertPdfToExcelBuffer(path, { scanned: true, ai: { enabled: true, provider: broken, render } }).catch((error) => assert.notEqual(error.code, "OCR_SERVICE_FAILED"));
+  assert.equal(usedLocalOcr(), true);
+});

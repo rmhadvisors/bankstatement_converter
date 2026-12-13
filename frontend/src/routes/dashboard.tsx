@@ -122,6 +122,7 @@ function Dashboard() {
   const [converting, setConverting] = useState(false);
   const [progress, setProgress] = useState<{
     fileName: string;
+    stage?: "ai";
     page?: number;
     totalPages?: number;
   } | null>(null);
@@ -242,7 +243,7 @@ function Dashboard() {
       try {
         setProgress({ fileName: file.name });
         const result = await convertPdfViaApi(group, pdfPassword.trim(), mode === "scanned", (p) =>
-          setProgress({ fileName: file.name, page: p.page, totalPages: p.totalPages }),
+          setProgress({ fileName: file.name, stage: p.stage, page: p.page, totalPages: p.totalPages }),
         );
         const rowsCount = result.rowsCount;
 
@@ -587,13 +588,18 @@ function Dashboard() {
                 {progress && (
                   <div className="mt-3 space-y-1.5" aria-live="polite">
                     <Progress
-                      value={progress.totalPages ? (100 * (progress.page ?? 0)) / progress.totalPages : 0}
+                      className="animate-pulse"
+                      // Never empty: a first page can take a minute, and an empty bar looks stuck.
+                      value={Math.max(5, progress.totalPages ? (100 * (progress.page ?? 0)) / progress.totalPages : 0)}
                       aria-label={`Converting ${progress.fileName}`}
                     />
                     <p className="text-xs text-muted-foreground">
                       {progress.totalPages
-                        ? `Reading page ${progress.page} of ${progress.totalPages} - ${progress.fileName}`
-                        : `Uploading and preparing ${progress.fileName}...`}
+                        ? `${progress.stage === "ai" ? "AI reader" : "Reading"}: ${progress.page} of ${progress.totalPages} pages done - ${progress.fileName}`
+                        : `${progress.stage === "ai" ? "Preparing pages for the AI reader" : "Uploading and preparing"} - ${progress.fileName}...`}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Scanned files can take several minutes. Keep this page open.
                     </p>
                   </div>
                 )}

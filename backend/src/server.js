@@ -207,7 +207,7 @@ async function runConversionJob(jobId, tempFilePath, fileName, options) {
     const result = await convertPdfToExcelBuffer(tempFilePath, {
       ...options,
       // Spread the job: handleConvertStatus needs its `kind` to keep answering 202.
-      onProgress: ({ page, totalPages }) => jobs.set(jobId, { ...jobs.get(jobId), status: "processing", page, totalPages }),
+      onProgress: ({ stage, page, totalPages }) => jobs.set(jobId, { ...jobs.get(jobId), status: "processing", stage, page, totalPages }),
     });
     const workbookName = sanitizeWorkbookName(fileName);
     const transactionCount = result.statement.accounts
