@@ -4,8 +4,13 @@ import { CreditCard, Fuel, Landmark, ReceiptText } from "lucide-react";
 const tabs = [
   { to: "/dashboard", label: "Bank Statement", icon: Landmark },
   { to: "/credit-card", label: "Credit Card", icon: CreditCard },
-  { to: "/invoice", label: "Invoices / Receipts", icon: ReceiptText },
-  { to: "/fuel-register", label: "Doc OCR", icon: Fuel },
+  // Their API routes are off unless the backend has INVOICE_ENABLED=true.
+  ...(import.meta.env.VITE_INVOICE_ENABLED === "true"
+    ? ([
+        { to: "/invoice", label: "Invoices / Receipts", icon: ReceiptText },
+        { to: "/fuel-register", label: "Doc OCR", icon: Fuel },
+      ] as const)
+    : []),
 ] as const;
 
 export function ConverterTabs() {

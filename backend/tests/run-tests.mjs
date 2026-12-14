@@ -11,6 +11,7 @@ for (const key of ["GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_
 await import("./bob-502.test.mjs");
 await import("./bob-273.test.mjs");
 await import("./bank-ai-fallback.test.mjs");
+await import("./server-flags.test.mjs");
 await import("./drcr-passbook.test.mjs");
 await import("./chain-passbook.test.mjs");
 await import("./bccb-june-26.test.mjs");

@@ -78,6 +78,8 @@ jobs:
 
           ssh "${ssh_args[@]}" "$remote" "mkdir -p -- '$DEPLOY_PATH'"
 
+          git rev-parse HEAD > backend/COMMIT # shown by /api/health
+
           rsync -az \
             -e "ssh -i $HOME/.ssh/hostinger_deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o BatchMode=yes -o StrictHostKeyChecking=yes" \
             --exclude='.env' \

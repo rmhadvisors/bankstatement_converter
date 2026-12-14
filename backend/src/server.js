@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
@@ -42,6 +43,19 @@ const FRONTEND_DIST = join(__dirname, "..", "..", "frontend", "dist");
 // PORT=0 (tests) means "any free port" -- `Number(PORT) || 8080` turned it into 8080 and collided
 // with the dev server. Unset or empty PORT still means 8080.
 const PORT = process.env.PORT ? Number(process.env.PORT) : 8080;
+// The invoice and fuel-register (Doc OCR) routes answer 404 unless this is "true".
+const INVOICE_ENABLED = process.env.INVOICE_ENABLED === "true";
+// The deploy workflow writes backend/COMMIT (the server has no git folder); a local run asks git.
+const COMMIT = (() => {
+  try {
+    return readFileSync(join(__dirname, "..", "COMMIT"), "utf8").trim();
+  } catch {}
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: __dirname, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "unknown";
+  }
+})();
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const UPLOAD_DIR = join(tmpdir(), "statement-savior-conversions");
 const STALE_UPLOAD_MS = 60 * 60 * 1000;
@@ -489,6 +503,10 @@ const server = createServer(async (req, res) => {
 
     const url = new URL(req.url, `http://${req.headers.host}`);
 
+    if (url.pathname === "/api/health" && req.method === "GET") {
+      return sendWebResponse(res, Response.json({ status: "ok", commit: COMMIT, invoiceEnabled: INVOICE_ENABLED }));
+    }
+
     if (url.pathname === "/api/convert" && req.method === "POST") {
       const webRequest = await nodeRequestToWebRequest(req);
       await sendWebResponse(
@@ -518,7 +536,7 @@ const server = createServer(async (req, res) => {
     }
 
     // Invoice / receipt converter (backend/src/invoice/service.js).
-    if (url.pathname.startsWith("/api/invoice/")) {
+    if (INVOICE_ENABLED && url.pathname.startsWith("/api/invoice/")) {
       const invoiceJob = url.pathname.match(/^\/api\/invoice\/convert\/([^/]+)$/);
       if (invoiceJob && req.method === "GET") return sendWebResponse(res, handleInvoiceStatus(invoiceJob[1]));
       if (url.pathname === "/api/invoice/config" && req.method === "GET") return sendWebResponse(res, await handleInvoiceConfig());
@@ -537,7 +555,7 @@ const server = createServer(async (req, res) => {
     }
 
     // Fuel sales register (backend/src/invoice/fuelService.js).
-    if (url.pathname.startsWith("/api/fuel-register/")) {
+    if (INVOICE_ENABLED && url.pathname.startsWith("/api/fuel-register/")) {
       const job = url.pathname.match(/^\/api\/fuel-register\/convert\/([^/]+)(?:\/page\/(\d+))?$/);
       if (job && req.method === "GET") return sendWebResponse(res, job[2] ? handleFuelPage(job[1], job[2]) : handleFuelStatus(job[1]));
       if (url.pathname === "/api/fuel-register/config" && req.method === "GET") return sendWebResponse(res, handleFuelConfig());

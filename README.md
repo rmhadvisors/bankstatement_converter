@@ -63,6 +63,10 @@ processes on two different platforms:
   - `ALLOWED_ORIGIN` — comma-separated list of origins allowed to call `/api/*`
     (the deployed frontend's URL, plus any Vercel preview-deployment URLs).
   - `OCR_SPACE_API_KEY`
+  - the Gemini settings in the table below; without them scans are read by OCR only
+
+  `GET /api/health` answers `{ status, commit, invoiceEnabled }`: compare `commit` with the pushed one to see
+  that a deploy went live.
 
   For an SSH-accessible Hostinger VPS, `.github/workflows/deploy-backend.yml` deploys
   the backend when changes are pushed to `main`, or when run manually from GitHub
@@ -82,6 +86,41 @@ Each folder has its own `package.json`, `.env.example`, and `.gitignore` and bui
 runs correctly with the other folder absent — neither depends on files outside its
 own directory. Because the two are on different origins in this deploy, the backend's
 CORS headers are driven entirely by `ALLOWED_ORIGIN`, not hardcoded to localhost.
+
+## Environment variables
+
+Backend (`backend/.env` or the host's settings). `backend/.env.example` explains them.
+
+| Variable | Needed | Default | What it does |
+| --- | --- | --- | --- |
+| `ALLOWED_ORIGIN` | yes | `http://localhost:5200` | Web addresses allowed to call the API, comma separated |
+| `OCR_SPACE_API_KEY` | yes | none | OCR for pages Gemini did not read; without it only local Tesseract is used |
+| `BANK_AI_FALLBACK` | yes | off | `true`: Gemini reads scans and statements that fail the checks |
+| `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` | A or B | none | A: Gemini through Vertex AI (`True`, project id, `global`). Outside Google Cloud the server user also needs `gcloud auth application-default login` |
+| `GEMINI_API_KEY`, `GEMINI_BILLING_CONFIRMED` | A or B | none | B: Gemini with an API key, and `true`. Leave the three settings of A unset |
+| `PORT` | no | `8080` | Port to listen on |
+| `INVOICE_ENABLED` | no | off | `true`: turns on `/api/invoice/*` and `/api/fuel-register/*` |
+| `TESSERACT_PATH` | no | found by itself | Full path of the Tesseract program |
+| `GEMINI_MODEL_BANK` | no | `gemini-3.8-flash` | Model for bank statements |
+| `BANK_AI_MAX_PAGES` | no | `60` | Pages per file sent to Gemini |
+| `BANK_AI_CONCURRENCY` | no | `4` | Gemini calls at once per file |
+| `GEMINI_MAX_CONCURRENT` | no | `6` | Gemini calls at once for all users |
+| `BANK_AI_IMAGE_PX` | no | `1600` | Long side of the page pictures |
+| `OCR_BUDGET_SECONDS` | no | `60` | Time limit for OCR per file |
+| `OCR_CONCURRENCY` | no | `4` | Pages in OCR at once |
+| `BANK_AI_THINKING` | no | `low` | Gemini reasoning level; `off` sends none |
+| `BANK_READER_PRIMARY`, `BANK_READER_ESCALATE` | no | `gemini`, none | Reader for all pages, and another one for the failing pages (`claude` or `gemini-pro`) |
+| `GEMINI_MODEL_BANK_PRO`, `BANK_CLAUDE_MODEL`, `ANTHROPIC_API_KEY` | no | none | Used only with those two |
+| `GEMINI_USAGE_LOG`, `USD_INR`, `GEMINI_PRICE_INPUT_PER_M`, `GEMINI_PRICE_OUTPUT_PER_M` | no | on, `88`, price list | Cost lines in the server log |
+
+Only used when `INVOICE_ENABLED=true`: `INVOICE_PROVIDER`, `INVOICE_PARTY_SIDE`, `INVOICE_CLIENT`, `INVOICE_DATA_DIR`,
+`INVOICE_HSN_DICTIONARY`, `INVOICE_HSN_REREAD`, `INVOICE_DEBUG_RAW`, `INVOICE_LLM_API_KEY`, `INVOICE_LLM_MODEL`,
+`INVOICE_LLM_CONCURRENCY`, `INVOICE_LLM_TIMEOUT_MS`, `GEMINI_MODEL`, `GEMINI_MODEL_INVOICE`, `GEMINI_MODEL_HANDWRITTEN`,
+`GEMINI_MODEL_FUEL_FIRST`, `GEMINI_MODEL_FUEL_SECOND`, `GEMINI_MODEL_FUEL_ARBITER`, `GEMINI_CONCURRENCY`,
+`FUEL_REGISTER_SAVED_READING`, `SARVAM_API_KEY`, `SARVAM_DPA_CONFIRMED`, `SARVAM_TIMEOUT_MS`.
+
+Frontend (set before the build): `VITE_API_BASE_URL` (the backend's address), `VITE_APP_BASE_PATH` (optional),
+`VITE_INVOICE_ENABLED` (`true` shows the Invoices and Doc OCR tabs; off by default).
 
 ## Tests
 
