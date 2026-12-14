@@ -170,6 +170,14 @@ function failingPages(rows, pageTotals, unread) {
   return { failed, breaks };
 }
 
+// The model sometimes gives a later page's brought-forward line as the opening balance: it equals a row's balance and does
+// not lead to the first row. Without it the opening balance is worked out from the first row.
+function isBroughtForward(value, rows) {
+  const equal = (left, right) => Math.abs(left - right) <= 0.005;
+  const leadsTo = (row) => row?.balance != null && equal(row.balance + (row.withdrawal || 0) - (row.deposit || 0), value);
+  return rows.some((row) => row.balance !== null && equal(row.balance, value)) && !leadsTo(rows[0]) && !leadsTo(rows.at(-1)); // last: newest first
+}
+
 function buildStatement(pageResults, meta, usages, model, unread = []) {
   // Pages in date order when every page has dated rows (a passbook photographed out of order still chains).
   const dateOf = (page) => { const days = pageResults.get(page).rows.map((row) => readDate(row.date)?.getTime()).filter(Number.isFinite).sort((a, b) => a - b); return days[Math.floor(days.length / 2)]; };
@@ -188,7 +196,7 @@ function buildStatement(pageResults, meta, usages, model, unread = []) {
     withdrawal: money(printed.withdrawal),
     deposit: money(printed.deposit),
     closingBalance: money(printed.closingBalance),
-    openingBalance: money(printed.openingBalance ?? meta.openingBalance),
+    openingBalance: [meta.openingBalance, printed.openingBalance].map(money).find((value) => value !== null && !isBroughtForward(value, transactions)) ?? null,
   };
   const accountInfo = [["Bank", meta.bank], ["Account Name", meta.accountName], ["Account Number", meta.accountNumber], ["IFSC Code", meta.ifsc], ["Statement Period", meta.period]]
     .filter(([, value]) => value)
@@ -208,6 +216,7 @@ function buildStatement(pageResults, meta, usages, model, unread = []) {
     ocrSourced: false,
     parsingErrors: [],
     reviewRows: [],
+    ...(unread.length ? { unreadPages: unread } : {}),
     logs: [],
     aiAssisted: { model, pages: ordered.length, calls: usages.length, costInr: usages.some((u) => estimateCostInr(u) === null) ? null : roundMoney(usages.reduce((sum, u) => sum + estimateCostInr(u), 0)) },
   };
@@ -276,6 +285,7 @@ async function readStatementWithAi(filePath, { fillUnread, provider = bankReader
       }
       const { reply, pages } = answer;
       if (reply.creditCardStatement) throw aiError("CREDIT_CARD_STATEMENT", "This looks like a credit card statement. Use the Credit Card converter instead.");
+      if (!group.includes(1)) reply.openingBalance = null; // calls finish in any order: the opening balance is page 1's
       for (const key of ["bank", "accountName", "accountNumber", "ifsc", "period", "openingBalance"]) if (meta[key] == null && reply[key] != null) meta[key] = reply[key];
       meta.printed = { ...meta.printed, ...Object.fromEntries(Object.entries(reply.printed || {}).filter(([, value]) => value !== null && value !== undefined)) };
       for (const page of pages) pageResults.set(page.page, page);

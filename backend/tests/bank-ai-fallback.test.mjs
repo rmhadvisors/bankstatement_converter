@@ -10,6 +10,7 @@ import { PDFDocument, StandardFonts } from "pdf-lib";
 import { convertPdfToExcelBuffer, parseRead, rowsByPage } from "../src/parsers/converter.js";
 import { extractScannedFile } from "../src/parsers/ocrExtractor.js";
 import { readStatementWithAi } from "../src/parsers/bankAiFallback.js";
+import { buildValidationReport, reviewStatus } from "../src/parsers/validation.js";
 
 // Saved Gemini answers (fixtures/ai/*.json): no network, no key. A 2-page demo statement, opening 1,000.00.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -246,6 +247,23 @@ test("a Gemini call that fails costs only its own pages: OCR reads those, the re
   assert.equal(statement.review.status, "ok");
 });
 
+test("a later page's brought-forward line is never the opening balance", async () => {
+  let fromPage1;
+  const provider = { name: "fake", complete: async ({ messages }) => {
+    const pages = messages[0].content[0].text.match(/page numbers: ([\d, ]+)/)[1].split(", ").map(Number);
+    if (pages.includes(1)) await new Promise((resolve) => setTimeout(resolve, 30));
+    const given = pages.includes(1) ? fromPage1 : perPage(3).balance;
+    return { text: JSON.stringify({ openingBalance: given, printed: { openingBalance: given }, pages: pages.map((page) => ({ page, rows: [perPage(page)] })) }), usage };
+  } };
+  for (fromPage1 of [100, null, perPage(2).balance]) {
+    const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider, render: renderPages(6) });
+    assert.equal(statement.reconciliation.openingBalance, 100);
+    assert.equal(statement.review.status, "ok");
+  }
+  fromPage1 = 150; // a first row is missing or misread: never hidden
+  assert.equal((await readStatementWithAi(pdf("bob-502.pdf"), { provider, render: renderPages(6) })).review.status, "needs_review");
+});
+
 test("pages neither Gemini nor OCR could read: NEEDS REVIEW with everything that was read", async () => {
   const statement = await readStatementWithAi(pdf("bob-502.pdf"), { provider: pagesProvider((pages) => pages.includes(5)), render: renderPages(12), fillUnread: async () => new Map([[4, [perPage(4)]]]) });
   assert.deepEqual(statement.transactions.map((row) => row.aiPage), [1, 2, 3, 4, 7, 8, 9, 10, 11, 12]);
@@ -343,4 +361,58 @@ test("the Gemini time limit starts after the upload; an upload that stands still
 
   const stuck = (_url, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
   await assert.rejects(geminiProvider({ apiKey: "k", fetchImpl: stuck }).complete({ system: "s", messages: [{ role: "user", content: "x" }], timeoutMs: 20, retries: 0 }), { code: "INVOICE_LLM_TIMEOUT" });
+});
+
+// The Bassein passbook as Gemini reads it (amounts, dates and balances only): 40 of its 41 rows. The 0.70 SMS charge of
+// 01-01-2026 is printed under the page heading and is missed, and the two NEFT rows after it come in the wrong order.
+const passbook = (page, opening, lines) => {
+  let balance = opening;
+  return lines.map(([date, amount]) => ({ page, date, description: amount < 0 ? "CHARGE" : "CREDIT", chequeNo: null, withdrawal: amount < 0 ? -amount : null, deposit: amount > 0 ? amount : null, balance: (balance = Math.round((balance + amount) * 100) / 100) }));
+};
+const basseinPages = () => {
+  const page4 = passbook(4, 224736.13, [["01/01/2026", -0.13], ["01/01/2026", 1326], ["07/01/2026", 23385], ["07/02/2026", 23385], ["09/03/2026", 23385], ["01/04/2026", -0.6], ["01/04/2026", -0.11], ["01/04/2026", 1815], ["08/04/2026", 23385], ["06/05/2026", 23385], ["07/06/2026", 23385], ["01/07/2026", -0.4], ["01/07/2026", -0.07], ["01/07/2026", 2332]]);
+  [page4[2], page4[3]] = [page4[3], page4[2]];
+  return [
+    passbook(2, 194916.03, [["01/01/2025", -10], ["01/01/2025", -1.8], ["01/01/2025", 1139], ["04/01/2025", 19133], ["03/02/2025", 19133], ["03/03/2025", 19133], ["25/03/2025", -250000], ["01/04/2025", -10], ["01/04/2025", -1.8], ["01/04/2025", 1578], ["04/04/2025", 19133], ["02/05/2025", 21259]]),
+    passbook(3, 45400.43, [["03/06/2025", 21259], ["01/07/2025", -10], ["01/07/2025", -1.8], ["01/07/2025", 330], ["03/07/2025", 21259], ["06/08/2025", 21259], ["09/09/2025", 21259], ["01/10/2025", -10], ["01/10/2025", -1.8], ["01/10/2025", 755], ["09/10/2025", 21259], ["20/10/2025", 25210], ["07/11/2025", 23385], ["07/12/2025", 23385]]),
+    page4,
+  ].map((rows) => ({ page: rows[0].page, rows }));
+};
+
+test("a gap in the balances suggests the missing row on the Review sheet and changes nothing (Bassein passbook)", async () => {
+  const answer = JSON.stringify({ openingBalance: 194916.03, pages: [{ page: 1, rows: [] }, ...basseinPages()] });
+  const provider = { name: "fake", complete: async ({ messages }) => {
+    const asked = messages[0].content[0].text.match(/page numbers: ([\d, ]+)/)[1].split(", ").map(Number);
+    return { text: JSON.stringify({ ...JSON.parse(answer), pages: JSON.parse(answer).pages.filter((page) => asked.includes(page.page)) }), usage };
+  } };
+  const { buffer, statement } = await convertPdfToExcelBuffer(await unsupportedPdf(), { ai: { enabled: true, provider, render: renderPages(4) } });
+  assert.equal(statement.review.status, "needs_review");
+  assert.equal(statement.transactions.length, 40, "a row was added");
+  assert.deepEqual(statement.transactions.map((row) => row.balance), basseinPages().flatMap((page) => page.rows.map((row) => row.balance)));
+  assert.equal(statement.transactions.at(-1).balance, 370517.82);
+  // The swapped NEFT rows break the balance too, but cancel out: nothing is missing there.
+  assert.deepEqual(statement.review.suggestions, ['Possible missing row between 07-12-2025 "CREDIT" (balance 2,24,736.83) and 01-01-2026 "CHARGE" (balance 2,24,736.00): amount 0.70 (withdrawal). Suggestion only, nothing was added; check the PDF.']);
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+  const sheet = [];
+  workbook.getWorksheet("Review Required").eachRow((row) => sheet.push(row.getCell(1).value));
+  assert.ok(sheet.some((line) => line.includes("amount 0.70 (withdrawal)")), sheet.join("\n"));
+});
+
+test("missing-row suggestion: direction, newest-first statements, misread balance, unread page", () => {
+  const row = (day, withdrawal, deposit, balance, aiPage) => ({ date: new Date(Date.UTC(2025, 4, day)), particulars: `R${day}`, withdrawal, deposit, balance, aiPage });
+  const suggestions = (transactions, extra = {}) => {
+    const statement = { transactions, logs: [], ...extra };
+    statement.reconciliation = buildValidationReport(statement, []);
+    return (reviewStatus(statement).suggestions ?? []).map((text) => text.replace(/ "R\d+" \(balance [^)]*\)/g, "").split(". ")[0]);
+  };
+  const gap = [row(1, 10, null, 90), row(2, 10, null, 130), row(3, 5, null, 125)]; // a deposit of 50 is missing
+  const expected = ["Possible missing row between 01-05-2025 and 02-05-2025: amount 50.00 (deposit)"];
+  assert.deepEqual(suggestions(gap), expected);
+  assert.deepEqual(suggestions([...gap].reverse()), expected);
+  assert.deepEqual(suggestions([row(1, 10, null, 90), row(2, 10, null, 88), row(3, 5, null, 75)]), []); // 88 is a misread 80
+  assert.deepEqual(suggestions([row(1, 10, null, 90, 1), row(2, 10, null, 30, 3)], { unreadPages: [2] }), []);
+  assert.deepEqual(suggestions([row(1, 10, null, 90), row(2, 10, null, 80)]), []);
+  // Balances read one line off from day 2 on (true ones: 88, 188, 183, 163): no row is missing.
+  assert.deepEqual(suggestions([row(1, 10, null, 90), row(2, 2, null, 188), row(3, null, 100, 183), row(4, 5, null, 163), row(5, 20, null, 163)]), []);
 });

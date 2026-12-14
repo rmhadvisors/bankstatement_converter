@@ -2,7 +2,7 @@
 // Uses whatever reader is configured in .env (so with BANK_AI_FALLBACK=true this also exercises the AI path and spends credit).
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { convertPdfToStatement } from "../src/parsers/converter.js";
+import { convertPdfToExcelBuffer } from "../src/parsers/converter.js";
 
 try { process.loadEnvFile(); } catch {}
 const sum = (rows, key) => Math.round(rows.reduce((n, r) => n + (r[key] || 0), 0) * 100) / 100;
@@ -13,7 +13,7 @@ for (const sample of JSON.parse(readFileSync("tests/samples/expected.json", "utf
   if (!existsSync(path)) { console.log(`SKIP  ${sample.name}  (missing ${sample.file})`); continue; }
   const problems = [];
   try {
-    const s = await convertPdfToStatement(path);
+    const { statement: s } = await convertPdfToExcelBuffer(path); // the same call as an upload
     const rows = s.transactions.filter((r) => r.particulars !== "B/F");
     const check = (what, got, want) => want !== undefined && JSON.stringify(got) !== JSON.stringify(want) && problems.push(`${what}: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
     check("status", s.review?.status, sample.status);
@@ -22,6 +22,7 @@ for (const sample of JSON.parse(readFileSync("tests/samples/expected.json", "utf
     check("withdrawal", sum(rows, "withdrawal"), sample.withdrawal);
     check("deposit", sum(rows, "deposit"), sample.deposit);
     check("closing", rows.at(-1)?.balance, sample.closing);
+    if (sample.suggestion) check(`suggestion "${sample.suggestion}"`, Boolean(s.review?.suggestions?.some((text) => text.includes(sample.suggestion))), true);
     if (sample.firstBalances) check("first balances", rows.slice(0, sample.firstBalances.length).map((r) => r.balance), sample.firstBalances);
     console.log(`  ${rows.length} rows, ${s.detectedFormat}, ${s.review?.status}${s.aiAssisted ? `, AI ${s.aiAssisted.model}` : ""}`);
   } catch (error) {

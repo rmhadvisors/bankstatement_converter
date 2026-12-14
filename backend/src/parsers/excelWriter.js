@@ -465,7 +465,7 @@ function populateStatementWorkbook(workbook, statement) {
 
   addStatementSheet(workbook, statement);
   if (statement.monthlyCheck?.length) addMonthlyCheckSheet(workbook, statement.monthlyCheck);
-  if (statement.review?.status === "needs_review") addReviewSheet(workbook, statement.review.reasons);
+  if (statement.review?.status === "needs_review") addReviewSheet(workbook, [...statement.review.reasons, ...(statement.review.suggestions ?? [])]);
 }
 
 // A statement that needs review (does not reconcile, or printed text is missing) gets a "Review Required" sheet, opened first, listing why.

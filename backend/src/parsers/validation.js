@@ -93,14 +93,48 @@ function findBalanceBreaks(transactions, openingBalance) {
         rowNumber: index + 1,
         date: row.date,
         particulars: row.particulars,
+        aiPage: row.aiPage,
         expectedBalance: expected,
         actualBalance: balance,
         difference: roundMoney(balance - expected),
+        amount: roundMoney(Number(row.deposit || 0) - Number(row.withdrawal || 0)),
+        previous: index === 0 ? null : rows[index - 1],
+        next: rows[index + 1] ?? null,
       });
     }
   }
 
   return breaks;
+}
+
+// Review-sheet hints for rows the reader may have left out. Hints only: no row is added and no balance changed.
+// Breaks on neighbouring rows that cancel out are a misread balance or two swapped rows, not a missing row. A gap over
+// an unread page is that page's rows, and the sheet already names the page. A step equal to the neighbouring row's amount
+// is a balance column read one line off.
+function missingRowSuggestions(breaks, unreadPages = []) {
+  const runs = [];
+  for (const item of breaks) {
+    if (runs.at(-1)?.at(-1).rowNumber === item.rowNumber - 1) runs.at(-1).push(item);
+    else runs.push([item]);
+  }
+  const fmt = (value) => Number(value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const name = (row, balance) => `${row.date instanceof Date ? row.date.toISOString().slice(0, 10).split("-").reverse().join("-") : "undated"} "${String(row.particulars ?? "").slice(0, 40).trim()}" (balance ${fmt(balance)})`;
+  const overUnread = ({ previous, aiPage }) => unreadPages.some((page) => page > Math.min(previous.aiPage, aiPage) && page < Math.max(previous.aiPage, aiPage));
+  const byRow = new Map(breaks.map((item) => [item.rowNumber, item]));
+  const same = (left, right) => Math.abs(left - right) < 0.005;
+  const step = (item) => item.actualBalance - item.previous.balance;
+  const oneLineOff = (item) => {
+    const { next } = item;
+    const before = byRow.get(item.rowNumber - 1);
+    const nextAmount = Number(next?.deposit || 0) - Number(next?.withdrawal || 0);
+    const nextIsOff = next && (moneyOrNull(next.balance) === null || byRow.has(item.rowNumber + 1));
+    return (nextIsOff && (same(step(item), nextAmount) || same(item.difference, nextAmount))) || (before?.previous && same(step(before), item.amount));
+  };
+  return runs
+    .filter((run) => Math.abs(run.reduce((sum, item) => sum + item.difference, 0)) > 0.05)
+    .flat()
+    .filter((item) => item.previous && !overUnread(item) && !oneLineOff(item))
+    .map((item) => `Possible missing row between ${name(item.previous, item.previous.balance)} and ${name(item, item.actualBalance)}: amount ${fmt(Math.abs(item.difference))} (${item.difference < 0 ? "withdrawal" : "deposit"}). Suggestion only, nothing was added; check the PDF.`);
 }
 
 // Bank reference/UTR numbers are used for reconciliation against other systems -- a single
@@ -514,7 +548,8 @@ function reviewStatus(statement) {
     }
   }
 
-  return { status: reasons.length ? "needs_review" : "ok", reasons, ...(notes.length ? { notes } : {}) };
+  const suggestions = missingRowSuggestions(breaks, statement.unreadPages);
+  return { status: reasons.length ? "needs_review" : "ok", reasons, ...(suggestions.length ? { suggestions } : {}), ...(notes.length ? { notes } : {}) };
 }
 
 export {
