@@ -17,9 +17,9 @@ async function startServer(t, env) {
   });
 }
 
-// INVOICE_ENABLED is set to "" and not left out: a developer's .env may turn it on.
-test("invoice and fuel-register routes are off by default and on with INVOICE_ENABLED=true", async (t) => {
-  const [off, on] = await Promise.all([startServer(t, { INVOICE_ENABLED: "" }), startServer(t, { INVOICE_ENABLED: "true" })]);
+// INVOICE_ENABLED is set to "" and not left out: a developer's .env may turn it off.
+test("invoice and fuel-register routes are on by default and off with INVOICE_ENABLED=false", async (t) => {
+  const [off, on] = await Promise.all([startServer(t, { INVOICE_ENABLED: "false" }), startServer(t, { INVOICE_ENABLED: "" })]);
   for (const path of ["/api/invoice/config", "/api/fuel-register/config"]) {
     assert.equal((await fetch(off + path)).status, 404, path);
     assert.equal((await fetch(on + path)).status, 200, path);

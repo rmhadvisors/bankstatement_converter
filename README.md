@@ -99,7 +99,7 @@ Backend (`backend/.env` or the host's settings). `backend/.env.example` explains
 | `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` | A or B | none | A: Gemini through Vertex AI (`True`, project id, `global`). Outside Google Cloud the server user also needs `gcloud auth application-default login` |
 | `GEMINI_API_KEY`, `GEMINI_BILLING_CONFIRMED` | A or B | none | B: Gemini with an API key, and `true`. Leave the three settings of A unset |
 | `PORT` | no | `8080` | Port to listen on |
-| `INVOICE_ENABLED` | no | off | `true`: turns on `/api/invoice/*` and `/api/fuel-register/*` |
+| `INVOICE_ENABLED` | no | on | `false`: turns off `/api/invoice/*` and `/api/fuel-register/*` |
 | `TESSERACT_PATH` | no | found by itself | Full path of the Tesseract program |
 | `GEMINI_MODEL_BANK` | no | `gemini-3.8-flash` | Model for bank statements |
 | `BANK_AI_MAX_PAGES` | no | `60` | Pages per file sent to Gemini |
@@ -113,14 +113,14 @@ Backend (`backend/.env` or the host's settings). `backend/.env.example` explains
 | `GEMINI_MODEL_BANK_PRO`, `BANK_CLAUDE_MODEL`, `ANTHROPIC_API_KEY` | no | none | Used only with those two |
 | `GEMINI_USAGE_LOG`, `USD_INR`, `GEMINI_PRICE_INPUT_PER_M`, `GEMINI_PRICE_OUTPUT_PER_M` | no | on, `88`, price list | Cost lines in the server log |
 
-Only used when `INVOICE_ENABLED=true`: `INVOICE_PROVIDER`, `INVOICE_PARTY_SIDE`, `INVOICE_CLIENT`, `INVOICE_DATA_DIR`,
+Not used when `INVOICE_ENABLED=false`: `INVOICE_PROVIDER`, `INVOICE_PARTY_SIDE`, `INVOICE_CLIENT`, `INVOICE_DATA_DIR`,
 `INVOICE_HSN_DICTIONARY`, `INVOICE_HSN_REREAD`, `INVOICE_DEBUG_RAW`, `INVOICE_LLM_API_KEY`, `INVOICE_LLM_MODEL`,
 `INVOICE_LLM_CONCURRENCY`, `INVOICE_LLM_TIMEOUT_MS`, `GEMINI_MODEL`, `GEMINI_MODEL_INVOICE`, `GEMINI_MODEL_HANDWRITTEN`,
 `GEMINI_MODEL_FUEL_FIRST`, `GEMINI_MODEL_FUEL_SECOND`, `GEMINI_MODEL_FUEL_ARBITER`, `GEMINI_CONCURRENCY`,
 `FUEL_REGISTER_SAVED_READING`, `SARVAM_API_KEY`, `SARVAM_DPA_CONFIRMED`, `SARVAM_TIMEOUT_MS`.
 
 Frontend (set before the build): `VITE_API_BASE_URL` (the backend's address), `VITE_APP_BASE_PATH` (optional),
-`VITE_INVOICE_ENABLED` (`true` shows the Invoices and Doc OCR tabs; off by default).
+`VITE_INVOICE_ENABLED` (`false` hides the Invoices and Doc OCR tabs; shown by default).
 
 ## Tests
 

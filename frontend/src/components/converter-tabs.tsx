@@ -4,8 +4,8 @@ import { CreditCard, Fuel, Landmark, ReceiptText } from "lucide-react";
 const tabs = [
   { to: "/dashboard", label: "Bank Statement", icon: Landmark },
   { to: "/credit-card", label: "Credit Card", icon: CreditCard },
-  // Their API routes are off unless the backend has INVOICE_ENABLED=true.
-  ...(import.meta.env.VITE_INVOICE_ENABLED === "true"
+  // Shown unless VITE_INVOICE_ENABLED is "false"; the backend turns their routes off with INVOICE_ENABLED=false.
+  ...(import.meta.env.VITE_INVOICE_ENABLED !== "false"
     ? ([
         { to: "/invoice", label: "Invoices / Receipts", icon: ReceiptText },
         { to: "/fuel-register", label: "Doc OCR", icon: Fuel },

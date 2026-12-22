@@ -43,8 +43,8 @@ const FRONTEND_DIST = join(__dirname, "..", "..", "frontend", "dist");
 // PORT=0 (tests) means "any free port" -- `Number(PORT) || 8080` turned it into 8080 and collided
 // with the dev server. Unset or empty PORT still means 8080.
 const PORT = process.env.PORT ? Number(process.env.PORT) : 8080;
-// The invoice and fuel-register (Doc OCR) routes answer 404 unless this is "true".
-const INVOICE_ENABLED = process.env.INVOICE_ENABLED === "true";
+// The invoice and fuel-register (Doc OCR) routes are on unless INVOICE_ENABLED is "false" (then 404).
+const INVOICE_ENABLED = process.env.INVOICE_ENABLED !== "false";
 // The deploy workflow writes backend/COMMIT (the server has no git folder); a local run asks git.
 const COMMIT = (() => {
   try {
